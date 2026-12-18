@@ -24,6 +24,8 @@ import {
   SessionStatus,
 } from '../types/models';
 import {
+  assertOnlineForMutation,
+  canMutateDb,
   getActiveStandard,
   getAllVaultExercises,
   getLocalPref,
@@ -36,7 +38,13 @@ import {
   setLocalPref,
   updateExerciseProgress,
 } from '../db/repository';
-import { pullAllFromCloud, subscribeToRealtimeChanges } from '../services/CloudSyncService';
+import {
+  getSyncStatus,
+  pullAllFromCloud,
+  subscribeToRealtimeChanges,
+  subscribeToSyncStatus,
+  SyncConnectionStatus,
+} from '../services/CloudSyncService';
 import { scheduleNextShedAlarm, setupAlarmChannel } from '../services/AlarmManager';
 import {
   audioMetronomeService,
@@ -107,6 +115,8 @@ export interface SessionContextValue extends SessionActions {
   voice: MetronomeVoice;
   feel: MetronomeFeelMode;
   autoStartNext: boolean;
+  syncStatus: SyncConnectionStatus;
+  isOffline: boolean;
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null);
@@ -265,6 +275,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [voice, setVoiceState] = useState<MetronomeVoice>(init.voice);
   const [feel, setFeelState] = useState<MetronomeFeelMode>(init.feel);
   const [autoStartNext, setAutoStartNextState] = useState(init.autoStartNext);
+  const [syncStatus, setSyncStatusState] = useState<SyncConnectionStatus>(() => getSyncStatus());
 
   const planRef = useRef(init.plan);
   const exercisesRef = useRef(init.exercises);
@@ -293,10 +304,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
       dirtyRef.current = false;
+      if (!canMutateDb()) return;
       setPlanLocal(saveSessionPlan(planRef.current));
     };
 
     const commit = (next: SessionPlan, mode: 'now' | 'debounced' = 'now') => {
+      if (!assertOnlineForMutation()) return;
       setPlanLocal(normalizePlan(next, exMapRef.current));
       if (mode === 'now') {
         persistNow();
@@ -339,13 +352,27 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const std = getActiveStandard();
       songRef.current = std;
       setSongState(std);
+      const userState = getUserSyncState();
+      if (userState.metronomeVoice) {
+        audioMetronomeService.setVoice(userState.metronomeVoice);
+        setVoiceState(userState.metronomeVoice);
+      }
+      if (userState.metronomeFeel) {
+        audioMetronomeService.setFeelMode(userState.metronomeFeel);
+        setFeelState(userState.metronomeFeel);
+      }
       if (dirtyRef.current) return;
       const stored = getSessionPlan();
       if (stored && stored.runningSince !== planRef.current.runningSince) {
         // Another device (or a relaunch) changed the clock; this device no longer owns it
         timerOwnerRef.current = false;
       }
-      setPlanLocal(followLibrary(stored ?? planRef.current));
+      if (!stored) {
+        timerOwnerRef.current = false;
+        setPlanLocal(freshSuggestion(configFromUserState()));
+        return;
+      }
+      setPlanLocal(followLibrary(stored));
     };
 
     const nowIso = () => new Date().toISOString();
@@ -404,6 +431,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
 
     const startTimer = () => {
+      if (!assertOnlineForMutation()) return;
       const p = working();
       if (!currentPending(p) || p.runningSince) return;
       commit({ ...p, runningSince: nowIso() });
@@ -416,12 +444,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
 
     const pauseTimer = () => {
+      if (!assertOnlineForMutation()) return;
       const p = working();
       if (!p.runningSince) return;
       commit(foldRunning(p, Date.now()));
     };
 
     const completeCurrent = () => {
+      if (!assertOnlineForMutation()) return;
       const p0 = working();
       if (!currentPending(p0)) return;
       const wasRunning = p0.runningSince !== null;
@@ -447,6 +477,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
 
     const skipCurrent = () => {
+      if (!assertOnlineForMutation()) return;
       const p0 = working();
       const target = currentPending(p0);
       if (!target) return;
@@ -470,6 +501,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
 
     const endSession = () => {
+      if (!assertOnlineForMutation()) return;
       const p = foldRunning(working(), Date.now());
       stopMetronome();
       commit({ ...p, status: 'complete', completedAt: nowIso() });
@@ -564,6 +596,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
 
     const setConfig = (partial: Partial<SessionConfig>) => {
+      if (!assertOnlineForMutation()) return;
       // Inputs feel live; persistence and re-suggestion happen once the user stops moving.
       const p = planRef.current;
       setPlanLocal({ ...p, config: { ...p.config, ...partial } });
@@ -627,6 +660,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
 
     const startNow = (exerciseId: string) => {
+      if (!assertOnlineForMutation()) return;
       const exercise = exMapRef.current.get(exerciseId);
       if (!exercise) return;
       let p = working();
@@ -678,6 +712,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
 
     const startMultipleNow = (exerciseIds: string[], autoStartTimer: boolean = true) => {
+      if (!assertOnlineForMutation()) return;
       if (exerciseIds.length === 0) return;
       let p = working();
       if (p.status === 'complete') {
@@ -765,6 +800,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
     // ---------- tempo, keys, sound ----------
     const setBpm = (delta: number) => {
+      if (!assertOnlineForMutation()) return;
       const p = working();
       const target = currentPending(p);
       if (!target) return;
@@ -790,18 +826,21 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
 
     const setVoice = (next: MetronomeVoice) => {
+      if (!assertOnlineForMutation()) return;
       audioMetronomeService.setVoice(next);
       setVoiceState(next);
       saveUserSyncState({ metronomeVoice: next });
     };
 
     const setFeel = (next: MetronomeFeelMode) => {
+      if (!assertOnlineForMutation()) return;
       audioMetronomeService.setFeelMode(next);
       setFeelState(next);
       saveUserSyncState({ metronomeFeel: next });
     };
 
     const toggleKey = (key: PitchKey) => {
+      if (!assertOnlineForMutation()) return;
       const p = working();
       const target = currentPending(p);
       if (!target) return;
@@ -862,8 +901,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     });
 
     const unsubscribe = subscribeToRealtimeChanges(() => actions.reloadFromDb());
+    const unsubStatus = subscribeToSyncStatus((nextStatus) => {
+      setSyncStatusState(nextStatus);
+      if (nextStatus === 'offline') {
+        if (configTimerRef.current) {
+          clearTimeout(configTimerRef.current);
+          configTimerRef.current = null;
+        }
+        if (saveTimerRef.current) {
+          clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        dirtyRef.current = false;
+        timerOwnerRef.current = false;
+      } else if (nextStatus === 'connected') {
+        actions.reloadFromDb();
+      }
+    });
 
     const tick = setInterval(() => {
+      if (!canMutateDb()) return;
       const p = normalizePlan(planRef.current, exMapRef.current);
       if (!p.runningSince || p.status !== 'running') return;
       const now = Date.now();
@@ -883,11 +940,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
       unsubscribe();
+      unsubStatus();
       clearInterval(tick);
       if (configTimerRef.current) clearTimeout(configTimerRef.current);
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
-        saveSessionPlan(planRef.current);
+        if (canMutateDb()) {
+          saveSessionPlan(planRef.current);
+        }
       }
       audioMetronomeService.stopMetronome();
     };
@@ -941,6 +1001,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     voice,
     feel,
     autoStartNext,
+    syncStatus,
+    isOffline: syncStatus === 'offline',
   };
 
   return (

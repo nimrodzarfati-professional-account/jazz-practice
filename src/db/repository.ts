@@ -47,6 +47,28 @@ let onCloudPushSessionPlan: ((p: SessionPlan) => void) | null = null;
 
 let onPracticeLogRecorded: ((entry: SessionLogEntry) => void) | null = null;
 let onStandardRotated: ((standard: ActiveStandard) => void) | null = null;
+let canMutateGuard: (() => boolean) | null = null;
+let onOfflineMutationBlocked: (() => void) | null = null;
+
+export function registerMutationGuard(
+  canMutate: () => boolean,
+  onBlocked?: () => void
+): void {
+  canMutateGuard = canMutate;
+  onOfflineMutationBlocked = onBlocked || null;
+}
+
+export function canMutateDb(): boolean {
+  return canMutateGuard ? canMutateGuard() : true;
+}
+
+export function assertOnlineForMutation(): boolean {
+  if (!canMutateDb()) {
+    onOfflineMutationBlocked?.();
+    return false;
+  }
+  return true;
+}
 
 export function registerPracticeLogRecordedListener(fn: (entry: SessionLogEntry) => void): void {
   onPracticeLogRecorded = fn;
@@ -832,6 +854,12 @@ export function removePendingMutation(id: string): void {
   db.runSync('DELETE FROM pending_mutations WHERE id = ?', [id]);
 }
 
+export function clearPendingMutations(): void {
+  initDatabase();
+  const db = getDb();
+  db.runSync('DELETE FROM pending_mutations');
+}
+
 // ==============================================================================
 // Public Read & Write Repository Functions (Write-Through to Supabase)
 // ==============================================================================
@@ -857,6 +885,9 @@ export function rotateActiveStandard(
   newKey: PitchKey,
   cycleDays: 7 | 10 | 14 = 14
 ): ActiveStandard {
+  if (!assertOnlineForMutation()) {
+    return getActiveStandard();
+  }
   initDatabase();
   const nowIso = new Date().toISOString();
   const updatedStd: ActiveStandard = {
@@ -900,6 +931,7 @@ export function getAllVaultExercises(): Exercise[] {
 }
 
 export function toggleExerciseRotation(id: string, inRotation: boolean): void {
+  if (!assertOnlineForMutation()) return;
   initDatabase();
   const db = getDb();
   const row = db.getFirstSync<any>('SELECT * FROM exercises WHERE id = ?', [id]);
@@ -929,6 +961,7 @@ export function toggleExerciseRotation(id: string, inRotation: boolean): void {
 }
 
 export function graduateExerciseToMaintenance(id: string): void {
+  if (!assertOnlineForMutation()) return;
   initDatabase();
   const db = getDb();
   db.runSync(
@@ -954,6 +987,7 @@ export function updateExerciseProgress(
   markPracticedNow: boolean,
   practicedMinutes?: number
 ): void {
+  if (!assertOnlineForMutation()) return;
   initDatabase();
   const db = getDb();
   if (markPracticedNow) {
@@ -990,6 +1024,7 @@ export function updateExerciseProgress(
 }
 
 export function incrementSkippedForCanceledSession(exerciseIds: string[]): void {
+  if (!assertOnlineForMutation()) return;
   initDatabase();
   const db = getDb();
   const stmt = db.prepareSync(
@@ -1011,7 +1046,6 @@ export function incrementSkippedForCanceledSession(exerciseIds: string[]): void 
 }
 
 export function addExercise(ex: Omit<Exercise, 'id'> & { id?: string }): Exercise {
-  initDatabase();
   const id = ex.id || `ex_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
   const rotationChangedAt = ex.rotationChangedAt || new Date().toISOString();
   const accumulatedInRotationMs = ex.accumulatedInRotationMs || 0;
@@ -1029,6 +1063,11 @@ export function addExercise(ex: Omit<Exercise, 'id'> & { id?: string }): Exercis
     homeworkStartedAt: ex.homeworkStartedAt || (ex.isHomework ? new Date().toISOString() : null),
   };
 
+  if (!assertOnlineForMutation()) {
+    return result;
+  }
+
+  initDatabase();
   upsertLocalExerciseFromCloud(result);
 
   if (onCloudPushExercise) {
@@ -1038,6 +1077,7 @@ export function addExercise(ex: Omit<Exercise, 'id'> & { id?: string }): Exercis
 }
 
 export function deleteExercise(id: string): void {
+  if (!assertOnlineForMutation()) return;
   initDatabase();
   const db = getDb();
   db.runSync('DELETE FROM exercises WHERE id = ?', [id]);
@@ -1063,6 +1103,7 @@ export function updateExerciseDetails(
   > &
     Partial<Pick<Exercise, 'isHomework' | 'homeworkStartedAt'>>
 ): void {
+  if (!assertOnlineForMutation()) return;
   initDatabase();
   const db = getDb();
   db.runSync(
@@ -1098,6 +1139,7 @@ export function updateExerciseDetails(
  * Assigns an exercise as a 7-day high-urgency Weekly Homework assignment (or clears it)
  */
 export function setExerciseHomework(id: string, isHomework: boolean): void {
+  if (!assertOnlineForMutation()) return;
   initDatabase();
   const db = getDb();
   const nowIso = isHomework ? new Date().toISOString() : null;
@@ -1121,6 +1163,7 @@ export function setExerciseHomework(id: string, isHomework: boolean): void {
  * Resolves the 7-day Homework cycle decision: keep in active rotation or archive to vault
  */
 export function resolveHomeworkDecision(id: string, decision: 'keep' | 'vault'): void {
+  if (!assertOnlineForMutation()) return;
   initDatabase();
   const db = getDb();
   db.runSync(
@@ -1150,6 +1193,7 @@ export function bulkAddExercises(
       Pick<Exercise, 'rotationChangedAt' | 'accumulatedInRotationMs' | 'accumulatedOutRotationMs'>
     >)[]
 ): Exercise[] {
+  if (!assertOnlineForMutation()) return [];
   initDatabase();
   const nowIso = new Date().toISOString();
   return items.map((item) =>
@@ -1217,12 +1261,27 @@ export function upsertLocalPracticeLogsFromCloud(logs: SessionLogEntry[]): void 
   setAppSetting(LOGS_SETTING_KEY, JSON.stringify(merged));
 }
 
+export function replaceLocalPracticeLogsFromCloud(remoteLogs: SessionLogEntry[]): void {
+  initDatabase();
+  const map = new Map<string, SessionLogEntry>();
+  for (const l of remoteLogs) map.set(l.id, l);
+  const merged = Array.from(map.values())
+    .sort((a, b) => b.practicedAt.localeCompare(a.practicedAt))
+    .slice(0, 200);
+  setAppSetting(LOGS_SETTING_KEY, JSON.stringify(merged));
+}
+
+export function deleteLocalPracticeLogFromCloud(id: string): void {
+  initDatabase();
+  const filtered = getPracticeLogs().filter((l) => l.id !== id);
+  setAppSetting(LOGS_SETTING_KEY, JSON.stringify(filtered));
+}
+
 export function logPracticeSession(
   exercise: Exercise,
   durationMinutes: number,
   standardTitle?: string
 ): SessionLogEntry {
-  initDatabase();
   const nowIso = new Date().toISOString();
   const entry: SessionLogEntry = {
     id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -1234,6 +1293,10 @@ export function logPracticeSession(
     masteredKeys: exercise.masteredKeys,
     practicedAt: nowIso,
   };
+  if (!assertOnlineForMutation()) {
+    return entry;
+  }
+  initDatabase();
   upsertLocalPracticeLogsFromCloud([entry]);
   if (onCloudPushPracticeLog) {
     onCloudPushPracticeLog(entry);
@@ -1278,6 +1341,9 @@ export function saveUserSyncState(
 ): UserSyncState {
   initDatabase();
   const current = getUserSyncState();
+  if (!assertOnlineForMutation()) {
+    return current;
+  }
 
   // Check if any field in `partial` actually changed to avoid redundant cloud writes & realtime loops
   const hasChanged = (Object.keys(partial) as (keyof typeof partial)[]).some((key) => {
@@ -1311,7 +1377,7 @@ export function saveUserSyncState(
 }
 
 // ==============================================================================
-// Session Plan (one JSON document in app_settings, LWW by updatedAt)
+// Session Plan (one JSON document in app_settings, DB is source of truth)
 // ==============================================================================
 
 const SESSION_PLAN_SETTING_KEY = 'shed_v2_session_plan_json';
@@ -1330,22 +1396,34 @@ export function getSessionPlan(): SessionPlan | null {
 }
 
 /**
- * Silent cache write for cloud pulls / realtime events. Applies only when the incoming plan is
- * newer than the local one, so a device's own echo is ignored. Never pushes.
+ * Silent cache write for cloud pulls / realtime events.
+ * DB is always the source of truth; returns false only when content is identical (own echo).
  */
 export function upsertLocalSessionPlanFromCloud(plan: SessionPlan): boolean {
   initDatabase();
   const local = getSessionPlan();
-  if (local && !(Date.parse(plan.updatedAt) > Date.parse(local.updatedAt))) {
+  if (local && JSON.stringify(local) === JSON.stringify(plan)) {
     return false;
   }
   setAppSetting(SESSION_PLAN_SETTING_KEY, JSON.stringify(plan));
   return true;
 }
 
+export function forceSetLocalSessionPlanFromCloud(plan: SessionPlan | null): void {
+  initDatabase();
+  if (!plan) {
+    setAppSetting(SESSION_PLAN_SETTING_KEY, '');
+    return;
+  }
+  setAppSetting(SESSION_PLAN_SETTING_KEY, JSON.stringify(plan));
+}
+
 export function saveSessionPlan(plan: SessionPlan): SessionPlan {
   initDatabase();
   const local = getSessionPlan();
+  if (!assertOnlineForMutation()) {
+    return local ?? plan;
+  }
   const { updatedAt: _nextUpdatedAt, ...nextBody } = plan;
   if (local) {
     const { updatedAt: _localUpdatedAt, ...localBody } = local;
@@ -1362,6 +1440,7 @@ export function saveSessionPlan(plan: SessionPlan): SessionPlan {
 }
 
 export function setExerciseBaseBpm(id: string, bpm: number): void {
+  if (!assertOnlineForMutation()) return;
   const ex = getExerciseById(id);
   if (!ex) return;
   const next: Exercise = { ...ex, currentBpm: Math.max(30, Math.min(320, Math.round(bpm))) };

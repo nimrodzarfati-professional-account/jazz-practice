@@ -20,6 +20,7 @@ import { StandardsScreen } from './src/screens/StandardsScreen';
 import { KnowledgeScreen } from './src/screens/KnowledgeScreen';
 import { ProgressScreen } from './src/screens/ProgressScreen';
 import { ScreenErrorBoundary } from './src/components/ScreenErrorBoundary';
+import { Callout } from './src/components/Callout';
 import { NavItem } from './src/components/NavItem';
 import { StampModal } from './src/components/StampModal';
 import { StampButton } from './src/components/StampButton';
@@ -30,6 +31,11 @@ import {
   setExerciseHomework,
   resolveHomeworkDecision,
 } from './src/db/repository';
+import {
+  isCloudConfigured,
+  pullAllFromCloud,
+  subscribeToOfflineBlocked,
+} from './src/services/CloudSyncService';
 import {
   isOverdueRotationExercise,
   isExpiredWeekExercise,
@@ -54,12 +60,32 @@ function AppContent() {
     startNow,
     startMultipleNow,
     reloadFromDb,
+    syncStatus,
+    isOffline,
   } = useSession();
   const [activeTab, setActiveTab] = useState<TabRoute>('today');
+  const [codexSearchRequest, setCodexSearchRequest] = useState<{
+    query: string;
+    nonce: number;
+  } | null>(null);
+  const [offlineAttempted, setOfflineAttempted] = useState(false);
+  const [isReconnecting, setIsReconnecting] = useState(false);
   const [showOverdueModal, setShowOverdueModal] = useState(false);
   const hasTriggeredOverdueRef = useRef(false);
   const [showWeekExpiredModal, setShowWeekExpiredModal] = useState(false);
   const hasTriggeredWeekExpiredRef = useRef(false);
+
+  useEffect(() => {
+    return subscribeToOfflineBlocked(() => {
+      setOfflineAttempted(true);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (syncStatus === 'connected') {
+      setOfflineAttempted(false);
+    }
+  }, [syncStatus]);
 
   const expiredWeekExercises = useMemo(() => {
     return exercises.filter((ex) => isExpiredWeekExercise(ex));
@@ -91,6 +117,7 @@ function AppContent() {
   }, [showOverdueModal, overdueExercises]);
 
   useEffect(() => {
+    if (syncStatus !== 'connected') return;
     if (!hasTriggeredWeekExpiredRef.current && expiredWeekExercises.length > 0) {
       hasTriggeredWeekExpiredRef.current = true;
       setShowWeekExpiredModal(true);
@@ -104,7 +131,18 @@ function AppContent() {
       setShowOverdueModal(true);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
     }
-  }, [expiredWeekExercises, overdueExercises, showWeekExpiredModal]);
+  }, [syncStatus, expiredWeekExercises, overdueExercises, showWeekExpiredModal]);
+
+  const handleReconnect = async () => {
+    if (isReconnecting) return;
+    setIsReconnecting(true);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    const res = await pullAllFromCloud();
+    setIsReconnecting(false);
+    if (res.success) {
+      reloadFromDb();
+    }
+  };
 
   const handleStartNow = (exerciseId: string) => {
     startNow(exerciseId);
@@ -230,12 +268,18 @@ function AppContent() {
     ) : activeTab === 'library' ? (
       <LibraryScreen
         onStartNow={handleStartNow}
-        onOpenKnowledge={() => setActiveTab('knowledge')}
+        onOpenKnowledge={(query) => {
+          setCodexSearchRequest({ query: query ?? '', nonce: Date.now() });
+          setActiveTab('knowledge');
+        }}
       />
     ) : activeTab === 'standards' ? (
       <StandardsScreen />
     ) : activeTab === 'knowledge' ? (
-      <KnowledgeScreen onStartExercise={handleStartNow} />
+      <KnowledgeScreen
+        onStartExercise={handleStartNow}
+        externalSearchRequest={codexSearchRequest}
+      />
     ) : (
       <ProgressScreen onOpenStandards={() => setActiveTab('standards')} />
     );
@@ -251,6 +295,47 @@ function AppContent() {
       onPress={() => setActiveTab(tab.id)}
     />
   ));
+
+  const offlineBanner =
+    isOffline || offlineAttempted ? (
+      <View style={styles.offlineBar}>
+        <Callout
+          tone="warn"
+          title={
+            syncStatus === 'syncing'
+              ? 'CONNECTING TO DATABASE • READ-ONLY'
+              : 'OFFLINE • READ-ONLY MODE'
+          }
+          body={
+            !isCloudConfigured()
+              ? 'No Supabase database connected. Connect your database in PROGRESS → SETTINGS to make changes.'
+              : syncStatus === 'syncing'
+              ? 'Syncing with Supabase database. Changes unlock once connected.'
+              : 'Database unreachable. Viewing cached data — changes are disabled while offline and re-align automatically from the database when back online.'
+          }
+          actions={
+            <>
+              {isCloudConfigured() ? (
+                <StampButton
+                  label={isReconnecting ? 'RECONNECTING…' : 'RECONNECT'}
+                  variant="primary"
+                  size="sm"
+                  disabled={isReconnecting}
+                  onPress={handleReconnect}
+                />
+              ) : (
+                <StampButton
+                  label="OPEN SETTINGS"
+                  variant="primary"
+                  size="sm"
+                  onPress={() => setActiveTab('progress')}
+                />
+              )}
+            </>
+          }
+        />
+      </View>
+    ) : null;
 
   return (
     <SafeAreaView style={[styles.root, { backgroundColor: colors.canvasBg }]}>
@@ -269,6 +354,7 @@ function AppContent() {
             <View style={styles.sidebarNav}>{navItems}</View>
           </View>
           <View style={styles.main}>
+            {offlineBanner}
             <ScreenErrorBoundary resetKey={activeTab}>
               {screen}
             </ScreenErrorBoundary>
@@ -277,6 +363,7 @@ function AppContent() {
       ) : (
         <>
           <View style={styles.main}>
+            {offlineBanner}
             <ScreenErrorBoundary resetKey={activeTab}>
               {screen}
             </ScreenErrorBoundary>
@@ -514,6 +601,10 @@ const styles = StyleSheet.create({
   },
   main: {
     flex: 1,
+  },
+  offlineBar: {
+    paddingHorizontal: 14,
+    paddingTop: 10,
   },
   desktopShell: {
     flex: 1,

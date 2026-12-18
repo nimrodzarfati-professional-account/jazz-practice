@@ -12,8 +12,8 @@ import {
   getAppSetting,
   setAppSetting,
   initDatabase,
-  getPracticeLogs,
   registerPracticeLogRecordedListener,
+  assertOnlineForMutation,
 } from './repository';
 import { CATALOG_STANDARDS_TUPLES, standardIdFromTitle } from './seedPokedex';
 
@@ -217,43 +217,11 @@ function migrateLegacyPokedexIfNeeded(): void {
 }
 
 /**
- * Merges the static catalog with user's database rows and practice log history.
+ * Merges the static catalog with user's database rows.
+ * Pure read: never triggers local writes or cloud pushes.
  */
 export function getPokedexStandards(): RepertoireStandard[] {
   const storedMap = readStoredRows();
-  const logs = getPracticeLogs();
-
-  // Check if any practiced standards should be marked known automatically
-  for (const log of logs) {
-    if (!log.standardTitle) continue;
-    const id = standardIdFromTitle(log.standardTitle);
-    const existing = storedMap.get(id);
-    if (!existing) {
-      // Find in catalog if possible
-      const tuple = CATALOG_STANDARDS_TUPLES.find(
-        ([t]) => normalizeStandardTitle(t) === normalizeStandardTitle(log.standardTitle!)
-      );
-      const defaultKey = tuple ? tuple[1] : 'C';
-      const loggedKeys =
-        Array.isArray(log.masteredKeys) && log.masteredKeys.length > 0
-          ? log.masteredKeys
-          : [defaultKey];
-
-      const autoKnown: RepertoireStandard = {
-        id: tuple ? standardIdFromTitle(tuple[0]) : id,
-        title: tuple ? tuple[0] : log.standardTitle.trim(),
-        composer: tuple ? tuple[3] : '',
-        defaultKey,
-        knownKeys: loggedKeys,
-        style: tuple ? tuple[2] : 'SWING',
-        notes: '',
-        isKnown: true,
-        isCustom: !tuple,
-        updatedAt: log.practicedAt,
-      };
-      persistRow(autoKnown, storedMap);
-    }
-  }
 
   const catalogIds = new Set<string>();
   const merged: RepertoireStandard[] = [];
@@ -325,6 +293,7 @@ export function toggleStandardCaught(
   id: string,
   forceKnown?: boolean
 ): RepertoireStandard | null {
+  if (!assertOnlineForMutation()) return null;
   const all = getPokedexStandards();
   const target = all.find((s) => s.id === id);
   if (!target) return null;
@@ -347,6 +316,7 @@ export function updateStandardMasteredKeys(
   keys: PitchKey[],
   defaultKey?: PitchKey
 ): RepertoireStandard | null {
+  if (!assertOnlineForMutation()) return null;
   const all = getPokedexStandards();
   const target = all.find((s) => s.id === id);
   if (!target) return null;
@@ -371,6 +341,7 @@ export function updateStandardPersonalNotes(
   notes: string,
   style?: StandardStyle
 ): RepertoireStandard | null {
+  if (!assertOnlineForMutation()) return null;
   const all = getPokedexStandards();
   const target = all.find((s) => s.id === id);
   if (!target) return null;
@@ -414,6 +385,7 @@ export function addCustomPokedexStandard(input: {
     updatedAt: now,
   };
 
+  if (!assertOnlineForMutation()) return created;
   persistRow(created);
   return created;
 }
@@ -427,6 +399,7 @@ export function getStoredRepertoireStandards(): RepertoireStandard[] {
 }
 
 export function deleteCustomStandard(id: string, skipCloudPush = false): void {
+  if (!skipCloudPush && !assertOnlineForMutation()) return;
   ensureRepertoireTable();
   if (sqliteDb) {
     try {
@@ -448,28 +421,92 @@ export function upsertLocalRepertoireFromCloud(cloudItems: RepertoireStandard[])
   ensureRepertoireTable();
   const map = readStoredRows();
   for (const item of cloudItems) {
-    const existing = map.get(item.id);
-    if (!existing || new Date(item.updatedAt) >= new Date(existing.updatedAt || 0)) {
-      persistRow(item, map, true);
+    persistRow(item, map, true);
+  }
+}
+
+export function replaceLocalRepertoireFromCloud(cloudItems: RepertoireStandard[]): void {
+  ensureRepertoireTable();
+  const nextMap = new Map<string, RepertoireStandard>();
+
+  for (const item of cloudItems) {
+    nextMap.set(item.id, item);
+  }
+
+  if (sqliteDb) {
+    try {
+      sqliteDb.runSync('DELETE FROM repertoire_standards;');
+      for (const std of nextMap.values()) {
+        sqliteDb.runSync(
+          `INSERT OR REPLACE INTO repertoire_standards
+           (id, title, default_key, known_keys, style, composer, notes, is_known, is_custom, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+          [
+            std.id,
+            std.title,
+            std.defaultKey,
+            JSON.stringify(std.knownKeys),
+            std.style,
+            std.composer,
+            std.notes,
+            std.isKnown ? 1 : 0,
+            std.isCustom ? 1 : 0,
+            std.updatedAt,
+          ]
+        );
+      }
+    } catch (err) {
+      console.warn('[RepertoireRepo] SQLite replace error:', err);
     }
   }
+
+  setAppSetting(REPERTOIRE_WEB_MIRROR_KEY, JSON.stringify(Array.from(nextMap.values())));
 }
 
 export function upsertSingleRepertoireFromCloud(item: RepertoireStandard): boolean {
   ensureRepertoireTable();
   const map = readStoredRows();
   const existing = map.get(item.id);
-  if (!existing || new Date(item.updatedAt) >= new Date(existing.updatedAt || 0)) {
-    persistRow(item, map, true);
-    return true;
+  if (existing && JSON.stringify(existing) === JSON.stringify(item)) {
+    return false;
   }
-  return false;
+  persistRow(item, map, true);
+  return true;
 }
 
 export function deleteLocalRepertoireFromCloud(id: string): void {
   deleteCustomStandard(id, true);
 }
 
-registerPracticeLogRecordedListener(() => {
-  getPokedexStandards();
+registerPracticeLogRecordedListener((log) => {
+  if (!log.standardTitle) return;
+  const storedMap = readStoredRows();
+  const tuple = CATALOG_STANDARDS_TUPLES.find(
+    ([t]) => normalizeStandardTitle(t) === normalizeStandardTitle(log.standardTitle!)
+  );
+  const id = tuple ? standardIdFromTitle(tuple[0]) : standardIdFromTitle(log.standardTitle);
+  const existing = storedMap.get(id);
+  if (existing && existing.isKnown) return;
+
+  const defaultKey = existing?.defaultKey ?? (tuple ? tuple[1] : 'C');
+  const loggedKeys =
+    Array.isArray(log.masteredKeys) && log.masteredKeys.length > 0
+      ? log.masteredKeys
+      : existing?.knownKeys?.length
+      ? existing.knownKeys
+      : [defaultKey];
+
+  const autoKnown: RepertoireStandard = {
+    id,
+    title: existing?.title ?? (tuple ? tuple[0] : log.standardTitle.trim()),
+    composer: existing?.composer ?? (tuple ? tuple[3] : ''),
+    defaultKey,
+    knownKeys: loggedKeys,
+    style: existing?.style ?? (tuple ? tuple[2] : 'SWING'),
+    notes: existing?.notes ?? '',
+    isKnown: true,
+    isCustom: existing ? existing.isCustom : !tuple,
+    updatedAt: log.practicedAt || new Date().toISOString(),
+  };
+  persistRow(autoKnown, storedMap, false);
 });

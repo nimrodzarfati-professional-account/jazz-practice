@@ -4,6 +4,7 @@ import * as Haptics from 'expo-haptics';
 import { useTheme } from '../../theme/ThemeContext';
 import { StandardStyle, STANDARD_STYLES } from '../../types/pokedex';
 import { PitchKey } from '../../types/models';
+import { assertOnlineForMutation } from '../../db/repository';
 import { StampModal } from '../StampModal';
 import { StampButton } from '../StampButton';
 import { StampInput } from '../StampInput';
@@ -46,6 +47,7 @@ export const AddStandardModal: React.FC<AddStandardModalProps> = ({
 
   const handleSave = () => {
     if (!title.trim()) return;
+    if (!assertOnlineForMutation()) return;
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
 
     onAdd({

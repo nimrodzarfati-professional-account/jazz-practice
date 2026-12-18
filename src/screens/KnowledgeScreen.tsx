@@ -16,7 +16,6 @@ import {
   Pressable,
   TextInput,
   StyleSheet,
-  Alert,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { useTheme } from '../theme/ThemeContext';
@@ -37,6 +36,7 @@ import { extractFrontmatter } from '../services/markdownParser';
 import { SectionHeader } from '../components/SectionHeader';
 import { StampBadge } from '../components/StampBadge';
 import { StampButton } from '../components/StampButton';
+import { StampModal } from '../components/StampModal';
 import { CreamBlock } from '../components/CreamBlock';
 import { SegmentedStamp } from '../components/SegmentedStamp';
 import { GraphView } from '../components/knowledge/GraphView';
@@ -47,9 +47,13 @@ import { subscribeToRealtimeChanges } from '../services/CloudSyncService';
 
 interface KnowledgeScreenProps {
   onStartExercise?: (exerciseId: string) => void;
+  externalSearchRequest?: { query: string; nonce: number } | null;
 }
 
-export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({ onStartExercise }) => {
+export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
+  onStartExercise,
+  externalSearchRequest,
+}) => {
   const { colors, typography } = useTheme();
   const { isDesktop } = useResponsiveLayout();
   const { exercises } = useSession();
@@ -74,6 +78,7 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({ onStartExercis
   const [isEditorVisible, setIsEditorVisible] = useState(false);
   const [noteToEdit, setNoteToEdit] = useState<KnowledgeNote | null>(null);
   const [isImportVisible, setIsImportVisible] = useState(false);
+  const [missingLinkTarget, setMissingLinkTarget] = useState<string | null>(null);
 
   // Reload notes from database
   const reloadNotes = () => {
@@ -92,6 +97,16 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({ onStartExercis
     });
     return () => unsubscribe();
   }, []);
+
+  useEffect(() => {
+    if (!externalSearchRequest) return;
+    setCurrentNoteId(null);
+    setNavHistory([]);
+    setViewMode('list');
+    setSelectedCategory('ALL');
+    setSelectedTag(null);
+    setSearchQuery(externalSearchRequest.query);
+  }, [externalSearchRequest]);
 
   // Compute all unique tags across notes with counts
   const tagCounts = useMemo(() => {
@@ -162,31 +177,27 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({ onStartExercis
     if (target) {
       handleOpenNote(target.id);
     } else {
-      // Note doesn't exist yet: offer to create it!
-      Alert.alert(
-        'Note Not Found',
-        `No note titled "${targetTitle}" exists yet. Would you like to create it?`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Create Note',
-            onPress: () => {
-              setNoteToEdit({
-                id: '',
-                title: targetTitle,
-                slug: '',
-                content: `# ${targetTitle}\n\nObservational notes and analysis...\n`,
-                category: 'THEORY',
-                tags: [],
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-              });
-              setIsEditorVisible(true);
-            },
-          },
-        ]
-      );
+      // Note doesn't exist yet: offer to create it in a cross-platform StampModal
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      setMissingLinkTarget(targetTitle);
     }
+  };
+
+  const handleConfirmCreateMissingLink = () => {
+    const targetTitle = missingLinkTarget;
+    setMissingLinkTarget(null);
+    if (!targetTitle) return;
+    setNoteToEdit({
+      id: '',
+      title: targetTitle,
+      slug: '',
+      content: `# ${targetTitle}\n\nObservational notes and analysis...\n`,
+      category: 'THEORY',
+      tags: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    setIsEditorVisible(true);
   };
 
   // Back button in NoteReader
@@ -329,7 +340,7 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({ onStartExercis
 
           {/* Graph View */}
           {viewMode === 'graph' ? (
-            <View style={styles.graphWrapper}>
+            <View style={[styles.graphWrapper, { borderColor: colors.inkBlack }]}>
               <GraphView notes={notes} onSelectNote={handleOpenNote} />
             </View>
           ) : (
@@ -508,7 +519,7 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({ onStartExercis
                             </Text>
                           ) : null}
 
-                          <View style={styles.noteCardFooter}>
+                          <View style={[styles.noteCardFooter, { borderTopColor: colors.recessedSurface }]}>
                             <View style={styles.tagsPreviewRow}>
                               {noteTags.slice(0, 3).map((tag) => (
                                 <Text
@@ -542,6 +553,38 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({ onStartExercis
           )}
         </ScrollView>
       )}
+
+      {/* Missing WikiLink Prompt Modal */}
+      <StampModal
+        visible={missingLinkTarget !== null}
+        title="NOTE NOT FOUND"
+        subtitle={
+          missingLinkTarget
+            ? `No note titled "${missingLinkTarget}" exists yet. Create it now?`
+            : undefined
+        }
+        onClose={() => setMissingLinkTarget(null)}
+        actions={
+          <>
+            <StampButton
+              label="CANCEL"
+              variant="tertiary"
+              size="sm"
+              onPress={() => setMissingLinkTarget(null)}
+            />
+            <StampButton
+              label="+ CREATE NOTE"
+              variant="primary"
+              size="sm"
+              onPress={handleConfirmCreateMissingLink}
+            />
+          </>
+        }
+      >
+        <Text style={[typography.mono, { color: colors.inkMuted }]}>
+          Creating this note will automatically connect all `[[{missingLinkTarget}]]` WikiLinks across your vault.
+        </Text>
+      </StampModal>
 
       {/* Editor Modal */}
       <NoteEditorModal
@@ -610,7 +653,6 @@ const styles = StyleSheet.create({
   graphWrapper: {
     height: 520,
     borderWidth: 2,
-    borderColor: '#181512',
     overflow: 'hidden',
   },
   searchBlock: {
@@ -672,7 +714,6 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     borderTopWidth: 1,
-    borderTopColor: '#E2D7C3',
     paddingTop: 6,
   },
   tagsPreviewRow: {

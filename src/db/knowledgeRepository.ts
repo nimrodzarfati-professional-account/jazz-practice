@@ -13,7 +13,12 @@ import {
   GraphNode,
   GraphEdge,
 } from '../types/knowledge';
-import { getAppSetting, setAppSetting, initDatabase } from './repository';
+import {
+  getAppSetting,
+  setAppSetting,
+  initDatabase,
+  assertOnlineForMutation,
+} from './repository';
 import { SEED_KNOWLEDGE_NOTES } from './seedKnowledge';
 import {
   extractFrontmatter,
@@ -23,6 +28,7 @@ import {
 } from '../services/markdownParser';
 
 const KNOWLEDGE_NOTES_SETTING_KEY = 'shed_v2_knowledge_notes_json';
+const KNOWLEDGE_SEEDED_SETTING_KEY = 'shed_v2_knowledge_seeded_v1';
 
 let onCloudPushNote: ((note: KnowledgeNote) => void) | null = null;
 let onCloudDeleteNote: ((id: string) => void) | null = null;
@@ -42,47 +48,62 @@ function normalizeTitle(str: string): string {
   return (str || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+function sanitizeAndSortNotes(list: KnowledgeNote[]): KnowledgeNote[] {
+  const sanitized = list.map((n) => ({
+    ...n,
+    title: n.title || 'Untitled Note',
+    slug: n.slug || generateSlug(n.title || 'untitled-note'),
+    content: n.content || '',
+    category: (n.category || 'THEORY') as KnowledgeCategory,
+    tags: Array.isArray(n.tags) ? n.tags : [],
+    pinned: Boolean(n.pinned),
+    relatedExerciseIds: Array.isArray(n.relatedExerciseIds) ? n.relatedExerciseIds : [],
+    createdAt: n.createdAt || new Date().toISOString(),
+    updatedAt: n.updatedAt || new Date().toISOString(),
+  }));
+  return sanitized.sort((a, b) => {
+    // Pinned notes first, then by latest updatedAt
+    if (a.pinned && !b.pinned) return -1;
+    if (!a.pinned && b.pinned) return 1;
+    return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+  });
+}
+
 /**
  * Retrieve all knowledge notes from the database.
- * Seeds initial notes on first run if none exist.
+ * Seeds initial notes once on first run if never seeded before.
  */
 export function getKnowledgeNotes(): KnowledgeNote[] {
   initDatabase();
   const raw = getAppSetting(KNOWLEDGE_NOTES_SETTING_KEY);
+  const alreadySeeded = getAppSetting(KNOWLEDGE_SEEDED_SETTING_KEY) === '1';
 
   if (!raw) {
-    // Seed initial notes
-    setKnowledgeNotes(SEED_KNOWLEDGE_NOTES);
-    return SEED_KNOWLEDGE_NOTES;
+    if (!alreadySeeded) {
+      setKnowledgeNotes(SEED_KNOWLEDGE_NOTES);
+      setAppSetting(KNOWLEDGE_SEEDED_SETTING_KEY, '1');
+      return SEED_KNOWLEDGE_NOTES;
+    }
+    return [];
   }
 
   try {
     const list = JSON.parse(raw) as KnowledgeNote[];
-    if (!Array.isArray(list) || list.length === 0) {
-      setKnowledgeNotes(SEED_KNOWLEDGE_NOTES);
-      return SEED_KNOWLEDGE_NOTES;
+    if (!Array.isArray(list)) {
+      if (!alreadySeeded) {
+        setKnowledgeNotes(SEED_KNOWLEDGE_NOTES);
+        setAppSetting(KNOWLEDGE_SEEDED_SETTING_KEY, '1');
+        return SEED_KNOWLEDGE_NOTES;
+      }
+      return [];
     }
-    const sanitized = list.map((n) => ({
-      ...n,
-      title: n.title || 'Untitled Note',
-      slug: n.slug || generateSlug(n.title || 'untitled-note'),
-      content: n.content || '',
-      category: (n.category || 'THEORY') as KnowledgeCategory,
-      tags: Array.isArray(n.tags) ? n.tags : [],
-      pinned: Boolean(n.pinned),
-      relatedExerciseIds: Array.isArray(n.relatedExerciseIds) ? n.relatedExerciseIds : [],
-      createdAt: n.createdAt || new Date().toISOString(),
-      updatedAt: n.updatedAt || new Date().toISOString(),
-    }));
-    return sanitized.sort((a, b) => {
-      // Pinned notes first, then by latest updatedAt
-      if (a.pinned && !b.pinned) return -1;
-      if (!a.pinned && b.pinned) return 1;
-      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
-    });
+    if (list.length > 0 && !alreadySeeded) {
+      setAppSetting(KNOWLEDGE_SEEDED_SETTING_KEY, '1');
+    }
+    return sanitizeAndSortNotes(list);
   } catch (err) {
     console.warn('[KnowledgeRepository] Failed to parse notes JSON:', err);
-    return SEED_KNOWLEDGE_NOTES;
+    return alreadySeeded ? [] : SEED_KNOWLEDGE_NOTES;
   }
 }
 
@@ -91,6 +112,7 @@ export function getKnowledgeNotes(): KnowledgeNote[] {
  */
 function setKnowledgeNotes(notes: KnowledgeNote[]): void {
   initDatabase();
+  setAppSetting(KNOWLEDGE_SEEDED_SETTING_KEY, '1');
   setAppSetting(KNOWLEDGE_NOTES_SETTING_KEY, JSON.stringify(notes));
 }
 
@@ -150,6 +172,22 @@ export function saveKnowledgeNote(
 
   const slug = generateSlug(noteInput.title);
 
+  if (!assertOnlineForMutation()) {
+    const fallback = (noteInput.id && notes.find((n) => n.id === noteInput.id)) || {
+      id: noteInput.id || `note_${Date.now()}`,
+      title: noteInput.title,
+      slug,
+      content: noteInput.content,
+      category,
+      tags: mergedTags,
+      pinned: Boolean(noteInput.pinned),
+      relatedExerciseIds: noteInput.relatedExerciseIds || [],
+      createdAt: noteInput.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    return fallback;
+  }
+
   let savedNote: KnowledgeNote;
 
   if (noteInput.id) {
@@ -208,6 +246,7 @@ export function saveKnowledgeNote(
  * Delete a note by ID
  */
 export function deleteKnowledgeNote(id: string): void {
+  if (!assertOnlineForMutation()) return;
   const notes = getKnowledgeNotes();
   const updated = notes.filter((n) => n.id !== id);
   setKnowledgeNotes(updated);
@@ -220,6 +259,7 @@ export function deleteKnowledgeNote(id: string): void {
  * Toggle pinned status of a note
  */
 export function togglePinNote(id: string): boolean {
+  if (!assertOnlineForMutation()) return false;
   const notes = getKnowledgeNotes();
   const target = notes.find((n) => n.id === id);
   if (!target) return false;
@@ -242,33 +282,38 @@ export function upsertLocalKnowledgeNotesFromCloud(cloudNotes: KnowledgeNote[]):
   for (const n of localNotes) map.set(n.id, n);
 
   for (const cn of cloudNotes) {
-    const existing = map.get(cn.id);
-    if (!existing || new Date(cn.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
-      map.set(cn.id, cn);
-    }
+    map.set(cn.id, cn);
   }
 
-  const merged = Array.from(map.values()).sort((a, b) => {
-    if (a.pinned && !b.pinned) return -1;
-    if (!a.pinned && b.pinned) return 1;
-    return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
-  });
-
-  setKnowledgeNotes(merged);
+  setKnowledgeNotes(sanitizeAndSortNotes(Array.from(map.values())));
 }
 
 /**
- * Update a single knowledge note from a Realtime event (called by CloudSyncService)
+ * Replaces local knowledge notes with the authoritative cloud snapshot,
+ * removing any local notes that were deleted remotely.
+ */
+export function replaceLocalKnowledgeNotesFromCloud(cloudNotes: KnowledgeNote[]): void {
+  initDatabase();
+  const map = new Map<string, KnowledgeNote>();
+  for (const cn of cloudNotes) {
+    map.set(cn.id, cn);
+  }
+  setKnowledgeNotes(sanitizeAndSortNotes(Array.from(map.values())));
+}
+
+/**
+ * Update a single knowledge note from a Realtime event (called by CloudSyncService).
+ * DB is always the source of truth; returns false only when content is identical.
  */
 export function upsertSingleKnowledgeNoteFromCloud(note: KnowledgeNote): boolean {
   initDatabase();
   const localNotes = getKnowledgeNotes();
   const existing = localNotes.find((n) => n.id === note.id);
-  if (!existing || new Date(note.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
-    upsertLocalKnowledgeNotesFromCloud([note]);
-    return true;
+  if (existing && JSON.stringify(existing) === JSON.stringify(note)) {
+    return false;
   }
-  return false;
+  upsertLocalKnowledgeNotesFromCloud([note]);
+  return true;
 }
 
 /**
@@ -488,5 +533,6 @@ export function importNoteFromMarkdown(
  * Reset knowledge base back to the initial seed notes
  */
 export function resetKnowledgeBaseToSeed(): void {
+  if (!assertOnlineForMutation()) return;
   setKnowledgeNotes(SEED_KNOWLEDGE_NOTES);
 }

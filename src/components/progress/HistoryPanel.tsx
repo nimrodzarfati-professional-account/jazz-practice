@@ -4,7 +4,7 @@ import { useTheme } from '../../theme/ThemeContext';
 import { useSession } from '../../session/SessionContext';
 import { SessionLogEntry } from '../../types/models';
 import { getPracticeLogs } from '../../db/repository';
-import { subscribeToSyncStatus } from '../../services/CloudSyncService';
+import { subscribeToRealtimeChanges, subscribeToSyncStatus } from '../../services/CloudSyncService';
 import { formatDateStamp, formatDuration, formatTimeOfDay, localDayKey } from '../../utils/format';
 import { CreamBlock } from '../CreamBlock';
 import { SectionHeader } from '../SectionHeader';
@@ -38,14 +38,19 @@ export const HistoryPanel: React.FC = () => {
   const [view, setView] = useState<HistoryView>('RECENT');
   const [showAll, setShowAll] = useState(false);
 
-  // Re-read on sync status changes and whenever the session plan changes (a block was logged)
+  // Re-read on sync status changes, realtime remote updates, and whenever the session plan changes
   useEffect(() => {
     const refresh = () => {
       setNowMs(Date.now());
       setLogs(getPracticeLogs());
     };
     refresh();
-    return subscribeToSyncStatus(refresh);
+    const unsubStatus = subscribeToSyncStatus(refresh);
+    const unsubRealtime = subscribeToRealtimeChanges(refresh);
+    return () => {
+      unsubStatus();
+      unsubRealtime();
+    };
   }, [plan.updatedAt]);
 
   const analytics = useMemo(() => {

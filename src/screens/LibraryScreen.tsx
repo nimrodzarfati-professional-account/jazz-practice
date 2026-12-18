@@ -7,6 +7,7 @@ import { useSession } from '../session/SessionContext';
 import { Exercise, ExerciseCategory, MusicalContext } from '../types/models';
 import {
   addExercise,
+  assertOnlineForMutation,
   bulkAddExercises,
   deleteExercise,
   setExerciseHomework,
@@ -153,6 +154,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onStartNow, onOpen
   const handleSave = () => {
     const title = form.title.trim();
     if (!title) return;
+    if (!assertOnlineForMutation()) return;
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
 
     const intensity = Number(form.effort);
@@ -211,6 +213,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({ onStartNow, onOpen
   };
 
   const handleBulkAdd = () => {
+    if (!assertOnlineForMutation()) return;
     const items = parseBulkExercisesInput(bulkText, {
       context: 'SOLOING',
       category: 'NEW_CONCEPT',

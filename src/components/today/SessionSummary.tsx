@@ -8,6 +8,7 @@ import {
   graduateExerciseToMaintenance,
   resolveHomeworkDecision,
   setExerciseBaseBpm,
+  setExerciseHomework,
 } from '../../db/repository';
 import { getHomeworkStats } from '../../services/CrateUtils';
 import { formatDateStamp } from '../../utils/format';
@@ -129,7 +130,13 @@ const DecisionRow: React.FC<{ block: ResolvedBlock; onSaved: () => void }> = ({ 
             ) : (
               <>
                 <StampButton
-                  label="THIS WEEK: KEEP"
+                  label="KEEP THIS WEEK"
+                  variant="primary"
+                  size="sm"
+                  onPress={() => markSaved('week', () => setExerciseHomework(exercise.id, true))}
+                />
+                <StampButton
+                  label="KEEP ACTIVE"
                   variant="tertiary"
                   size="sm"
                   onPress={() => markSaved('week', () => resolveHomeworkDecision(exercise.id, 'keep'))}

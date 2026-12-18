@@ -4,7 +4,8 @@ import { Oswald_700Bold } from '@expo-google-fonts/oswald';
 import { CourierPrime_400Regular, CourierPrime_700Bold } from '@expo-google-fonts/courier-prime';
 import * as SplashScreen from 'expo-splash-screen';
 import { colors, warmColors, spacing, borderWidths, shadows, fontFamilies, typography } from './tokens';
-import { getUserSyncState, saveUserSyncState } from '../db/repository';
+import { assertOnlineForMutation, getUserSyncState, saveUserSyncState } from '../db/repository';
+import { subscribeToRealtimeChanges } from '../services/CloudSyncService';
 
 SplashScreen.preventAutoHideAsync();
 
@@ -61,6 +62,7 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
   });
 
   const toggleTheme = () => {
+    if (!assertOnlineForMutation()) return;
     setMode((prevMode) => {
       const nextMode = prevMode === 'default' ? 'warm' : 'default';
       try {
@@ -69,6 +71,17 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
       return nextMode;
     });
   };
+
+  React.useEffect(() => {
+    return subscribeToRealtimeChanges(() => {
+      try {
+        const syncedMode = getUserSyncState().themeMode;
+        if (syncedMode === 'default' || syncedMode === 'warm') {
+          setMode((prev) => (prev === syncedMode ? prev : syncedMode));
+        }
+      } catch {}
+    });
+  }, []);
 
   const currentTheme = useMemo(() => ({
     colors: mode === 'default' ? colors : warmColors,

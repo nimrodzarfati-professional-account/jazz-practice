@@ -24,6 +24,7 @@ import {
   updateStandardMasteredKeys,
   updateStandardPersonalNotes,
   addCustomPokedexStandard,
+  deleteCustomStandard,
   normalizeStandardTitle,
 } from '../db/pokedexRepository';
 import { rotateActiveStandard } from '../db/repository';
@@ -286,7 +287,7 @@ export const StandardsScreen: React.FC = () => {
                     { id: 'KNOWN', label: 'MY REPERTOIRE', count: stats.knownCount },
                     {
                       id: 'CATALOG',
-                      label: `1,500 CATALOG`,
+                      label: 'CATALOG',
                       count: standards.length,
                     },
                   ]}
@@ -353,7 +354,7 @@ export const StandardsScreen: React.FC = () => {
                 placeholder={
                   tab === 'KNOWN'
                     ? 'Search your known standards...'
-                    : 'Search the 1,500 standards catalog to check off...'
+                    : 'Search the standards catalog to check off...'
                 }
                 value={searchQuery}
                 onChangeText={setSearchQuery}
@@ -457,7 +458,7 @@ export const StandardsScreen: React.FC = () => {
             </Text>
             <Text style={[typography.mono, styles.emptySub, { color: colors.inkMuted }]}>
               {tab === 'KNOWN' && stats.knownCount === 0
-                ? 'Switch to 1,500 CATALOG to check off tunes you already know, or add one directly.'
+                ? 'Switch to CATALOG to check off tunes you already know, or add one directly.'
                 : searchQuery.trim()
                 ? `"${searchQuery.trim()}" isn't in the local list yet. Add it to your repertoire in one tap.`
                 : 'Try clearing the active Key or Style filter.'}
@@ -465,7 +466,7 @@ export const StandardsScreen: React.FC = () => {
             <View style={styles.emptyActions}>
               {tab === 'KNOWN' && stats.knownCount === 0 && (
                 <StampButton
-                  label="BROWSE 1,500 CATALOG"
+                  label="BROWSE CATALOG"
                   variant="primary"
                   size="sm"
                   onPress={() => setTab('CATALOG')}
@@ -498,6 +499,11 @@ export const StandardsScreen: React.FC = () => {
           refresh();
         }}
         onSetAsActiveStandard={handleSetAsActiveStandard}
+        onDeleteCustom={(id) => {
+          if (suggestedTune?.id === id) setSuggestedTune(null);
+          deleteCustomStandard(id);
+          refresh();
+        }}
         isActiveStandard={
           selectedStandard
             ? normalizeStandardTitle(selectedStandard.title) === activeSongNorm

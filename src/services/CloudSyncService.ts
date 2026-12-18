@@ -1,6 +1,7 @@
 /**
  * CloudSyncService — Supabase-First Data Layer with Persistent Offline Mirror
  */
+import * as Haptics from 'expo-haptics';
 import { AppState, Platform } from 'react-native';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import {
@@ -18,24 +19,26 @@ import {
   deleteLocalExerciseFromCloud,
   upsertLocalStandardFromCloud,
   replaceLocalCacheWithCloudData,
-  savePendingMutation,
-  getPendingMutations,
-  removePendingMutation,
+  clearPendingMutations,
   registerCloudSyncHandlers,
+  registerMutationGuard,
   getAppSetting,
   setAppSetting,
   getPracticeLogs,
   upsertLocalPracticeLogsFromCloud,
+  replaceLocalPracticeLogsFromCloud,
+  deleteLocalPracticeLogFromCloud,
   getUserSyncState,
   upsertLocalUserStateFromCloud,
   getSessionPlan,
   upsertLocalSessionPlanFromCloud,
+  forceSetLocalSessionPlanFromCloud,
 } from '../db/repository';
 import { KnowledgeNote } from '../types/knowledge';
 import {
   getKnowledgeNotes,
   registerKnowledgeCloudHandlers,
-  upsertLocalKnowledgeNotesFromCloud,
+  replaceLocalKnowledgeNotesFromCloud,
   upsertSingleKnowledgeNoteFromCloud,
   deleteLocalKnowledgeNoteFromCloud,
 } from '../db/knowledgeRepository';
@@ -47,7 +50,7 @@ import {
 import {
   registerRepertoireCloudHandlers,
   getStoredRepertoireStandards,
-  upsertLocalRepertoireFromCloud,
+  replaceLocalRepertoireFromCloud,
   upsertSingleRepertoireFromCloud,
   deleteLocalRepertoireFromCloud,
 } from '../db/pokedexRepository';
@@ -61,19 +64,82 @@ interface CloudConfig {
 
 let supabaseInstance: SupabaseClient | null = null;
 let currentConfig: CloudConfig | null = null;
-let syncStatus: SyncConnectionStatus = 'syncing';
+let syncStatus: SyncConnectionStatus =
+  Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.onLine === false
+    ? 'offline'
+    : 'syncing';
 const statusListeners = new Set<(status: SyncConnectionStatus) => void>();
+const offlineBlockedListeners = new Set<() => void>();
 let activeRealtimeReconnect: (() => void) | null = null;
+let offlinePollTimer: ReturnType<typeof setInterval> | null = null;
+
+function ensureOfflineRecoveryPoller(): void {
+  if (syncStatus === 'offline' && isCloudConfigured()) {
+    if (!offlinePollTimer) {
+      offlinePollTimer = setInterval(() => {
+        if (
+          Platform.OS === 'web' &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false
+        ) {
+          return;
+        }
+        if (syncStatus !== 'offline' || !isCloudConfigured()) {
+          if (offlinePollTimer) {
+            clearInterval(offlinePollTimer);
+            offlinePollTimer = null;
+          }
+          return;
+        }
+        pullAllFromCloud().then((res) => {
+          if (res.success) {
+            activeRealtimeReconnect?.();
+            notifyRealtimeListeners();
+          }
+        });
+      }, 5000);
+    }
+  } else if (offlinePollTimer) {
+    clearInterval(offlinePollTimer);
+    offlinePollTimer = null;
+  }
+}
 
 function setSyncStatus(next: SyncConnectionStatus): void {
   if (syncStatus !== next) {
     syncStatus = next;
     statusListeners.forEach((listener) => listener(syncStatus));
   }
+  ensureOfflineRecoveryPoller();
 }
 
 export function getSyncStatus(): SyncConnectionStatus {
   return syncStatus;
+}
+
+export function canMutateOnline(): boolean {
+  if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.onLine === false) {
+    if (syncStatus !== 'offline') setSyncStatus('offline');
+    return false;
+  }
+  if (!isCloudConfigured()) return false;
+  return syncStatus === 'connected';
+}
+
+export function notifyOfflineWriteBlocked(): void {
+  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+  offlineBlockedListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {}
+  });
+}
+
+export function subscribeToOfflineBlocked(listener: () => void): () => void {
+  offlineBlockedListeners.add(listener);
+  return () => {
+    offlineBlockedListeners.delete(listener);
+  };
 }
 
 export function subscribeToSyncStatus(
@@ -469,17 +535,8 @@ export function cloudRowToRepertoire(row: any): RepertoireStandard {
 // ==============================================================================
 
 export async function pushExerciseToCloud(exercise: Exercise): Promise<void> {
-  const mutationId = `mut_ex_${exercise.id}`;
   const client = getSupabaseClient();
-
   if (!client) {
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'exercise',
-      action: 'UPSERT',
-      payload: JSON.stringify(exercise),
-      createdAt: new Date().toISOString(),
-    });
     setSyncStatus('offline');
     return;
   }
@@ -487,17 +544,9 @@ export async function pushExerciseToCloud(exercise: Exercise): Promise<void> {
   try {
     const { error } = await upsertExercisesWithFallback(client, [exercise]);
     if (error) throw error;
-    removePendingMutation(mutationId);
     setSyncStatus('connected');
   } catch (err) {
-    console.warn('[CloudSync] Offline or failed pushExercise, queued for retry:', err);
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'exercise',
-      action: 'UPSERT',
-      payload: JSON.stringify(exercise),
-      createdAt: new Date().toISOString(),
-    });
+    console.warn('[CloudSync] Failed pushExercise:', err);
     if (!isSchemaOrPolicyError(err)) {
       setSyncStatus('offline');
     }
@@ -505,17 +554,8 @@ export async function pushExerciseToCloud(exercise: Exercise): Promise<void> {
 }
 
 export async function pushDeleteExerciseToCloud(id: string): Promise<void> {
-  const mutationId = `mut_ex_${id}`;
   const client = getSupabaseClient();
-
   if (!client) {
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'exercise',
-      action: 'DELETE',
-      payload: JSON.stringify({ id }),
-      createdAt: new Date().toISOString(),
-    });
     setSyncStatus('offline');
     return;
   }
@@ -523,17 +563,9 @@ export async function pushDeleteExerciseToCloud(id: string): Promise<void> {
   try {
     const { error } = await client.from('exercises').delete().eq('id', id);
     if (error) throw error;
-    removePendingMutation(mutationId);
     setSyncStatus('connected');
   } catch (err) {
-    console.warn('[CloudSync] Offline or failed pushDelete, queued for retry:', err);
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'exercise',
-      action: 'DELETE',
-      payload: JSON.stringify({ id }),
-      createdAt: new Date().toISOString(),
-    });
+    console.warn('[CloudSync] Failed pushDeleteExercise:', err);
     if (!isSchemaOrPolicyError(err)) {
       setSyncStatus('offline');
     }
@@ -541,17 +573,8 @@ export async function pushDeleteExerciseToCloud(id: string): Promise<void> {
 }
 
 export async function pushStandardToCloud(standard: ActiveStandard): Promise<void> {
-  const mutationId = `mut_std_${standard.id || 'std_1'}`;
   const client = getSupabaseClient();
-
   if (!client) {
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'standard',
-      action: 'UPSERT',
-      payload: JSON.stringify(standard),
-      createdAt: new Date().toISOString(),
-    });
     setSyncStatus('offline');
     return;
   }
@@ -560,17 +583,9 @@ export async function pushStandardToCloud(standard: ActiveStandard): Promise<voi
     const row = standardToCloudRow(standard);
     const { error } = await client.from('active_standard').upsert(row);
     if (error) throw error;
-    removePendingMutation(mutationId);
     setSyncStatus('connected');
   } catch (err) {
-    console.warn('[CloudSync] Offline or failed pushStandard, queued for retry:', err);
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'standard',
-      action: 'UPSERT',
-      payload: JSON.stringify(standard),
-      createdAt: new Date().toISOString(),
-    });
+    console.warn('[CloudSync] Failed pushStandard:', err);
     if (!isSchemaOrPolicyError(err)) {
       setSyncStatus('offline');
     }
@@ -578,17 +593,8 @@ export async function pushStandardToCloud(standard: ActiveStandard): Promise<voi
 }
 
 export async function pushPracticeLogToCloud(log: SessionLogEntry): Promise<void> {
-  const mutationId = `mut_log_${log.id}`;
   const client = getSupabaseClient();
-
   if (!client) {
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'practice_log',
-      action: 'UPSERT',
-      payload: JSON.stringify(log),
-      createdAt: new Date().toISOString(),
-    });
     setSyncStatus('offline');
     return;
   }
@@ -596,24 +602,12 @@ export async function pushPracticeLogToCloud(log: SessionLogEntry): Promise<void
   try {
     const { error } = await client.from('practice_logs').upsert(practiceLogToCloudRow(log));
     if (error) {
-      if (isSchemaOrPolicyError(error)) {
-        // Optional table not yet migrated in Supabase; keep connection live
-        removePendingMutation(mutationId);
-        return;
-      }
+      if (isSchemaOrPolicyError(error)) return;
       throw error;
     }
-    removePendingMutation(mutationId);
     setSyncStatus('connected');
   } catch (err) {
-    console.warn('[CloudSync] Offline or failed pushPracticeLog, queued for retry:', err);
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'practice_log',
-      action: 'UPSERT',
-      payload: JSON.stringify(log),
-      createdAt: new Date().toISOString(),
-    });
+    console.warn('[CloudSync] Failed pushPracticeLog:', err);
     if (!isSchemaOrPolicyError(err)) {
       setSyncStatus('offline');
     }
@@ -621,17 +615,8 @@ export async function pushPracticeLogToCloud(log: SessionLogEntry): Promise<void
 }
 
 export async function pushUserStateToCloud(state: UserSyncState): Promise<void> {
-  const mutationId = 'mut_user_state_1';
   const client = getSupabaseClient();
-
   if (!client) {
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'user_state',
-      action: 'UPSERT',
-      payload: JSON.stringify(state),
-      createdAt: new Date().toISOString(),
-    });
     setSyncStatus('offline');
     return;
   }
@@ -639,24 +624,12 @@ export async function pushUserStateToCloud(state: UserSyncState): Promise<void> 
   try {
     const { error } = await client.from('user_sync_state').upsert(userStateToCloudRow(state));
     if (error) {
-      if (isSchemaOrPolicyError(error)) {
-        // Optional table not yet migrated in Supabase; do not mark DB offline
-        removePendingMutation(mutationId);
-        return;
-      }
+      if (isSchemaOrPolicyError(error)) return;
       throw error;
     }
-    removePendingMutation(mutationId);
     setSyncStatus('connected');
   } catch (err) {
-    console.warn('[CloudSync] Offline or failed pushUserState, queued for retry:', err);
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'user_state',
-      action: 'UPSERT',
-      payload: JSON.stringify(state),
-      createdAt: new Date().toISOString(),
-    });
+    console.warn('[CloudSync] Failed pushUserState:', err);
     if (!isSchemaOrPolicyError(err)) {
       setSyncStatus('offline');
     }
@@ -664,17 +637,8 @@ export async function pushUserStateToCloud(state: UserSyncState): Promise<void> 
 }
 
 export async function pushSessionPlanToCloud(plan: SessionPlan): Promise<void> {
-  const mutationId = 'mut_session_plan_1';
   const client = getSupabaseClient();
-
   if (!client) {
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'session_plan',
-      action: 'UPSERT',
-      payload: JSON.stringify(plan),
-      createdAt: new Date().toISOString(),
-    });
     setSyncStatus('offline');
     return;
   }
@@ -682,24 +646,12 @@ export async function pushSessionPlanToCloud(plan: SessionPlan): Promise<void> {
   try {
     const { error } = await client.from('session_plan').upsert(sessionPlanToCloudRow(plan));
     if (error) {
-      if (isSchemaOrPolicyError(error)) {
-        // Optional table not yet migrated in Supabase; do not mark DB offline
-        removePendingMutation(mutationId);
-        return;
-      }
+      if (isSchemaOrPolicyError(error)) return;
       throw error;
     }
-    removePendingMutation(mutationId);
     setSyncStatus('connected');
   } catch (err) {
-    console.warn('[CloudSync] Offline or failed pushSessionPlan, queued for retry:', err);
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'session_plan',
-      action: 'UPSERT',
-      payload: JSON.stringify(plan),
-      createdAt: new Date().toISOString(),
-    });
+    console.warn('[CloudSync] Failed pushSessionPlan:', err);
     if (!isSchemaOrPolicyError(err)) {
       setSyncStatus('offline');
     }
@@ -707,17 +659,8 @@ export async function pushSessionPlanToCloud(plan: SessionPlan): Promise<void> {
 }
 
 export async function pushKnowledgeNoteToCloud(note: KnowledgeNote): Promise<void> {
-  const mutationId = `mut_note_${note.id}`;
   const client = getSupabaseClient();
-
   if (!client) {
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'knowledge_note',
-      action: 'UPSERT',
-      payload: JSON.stringify(note),
-      createdAt: new Date().toISOString(),
-    });
     setSyncStatus('offline');
     return;
   }
@@ -727,24 +670,12 @@ export async function pushKnowledgeNoteToCloud(note: KnowledgeNote): Promise<voi
       .from('knowledge_notes')
       .upsert(knowledgeNoteToCloudRow(note));
     if (error) {
-      if (isSchemaOrPolicyError(error)) {
-        // Optional table not yet migrated in Supabase; do not mark DB offline
-        removePendingMutation(mutationId);
-        return;
-      }
+      if (isSchemaOrPolicyError(error)) return;
       throw error;
     }
-    removePendingMutation(mutationId);
     setSyncStatus('connected');
   } catch (err) {
-    console.warn('[CloudSync] Offline or failed pushKnowledgeNote, queued for retry:', err);
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'knowledge_note',
-      action: 'UPSERT',
-      payload: JSON.stringify(note),
-      createdAt: new Date().toISOString(),
-    });
+    console.warn('[CloudSync] Failed pushKnowledgeNote:', err);
     if (!isSchemaOrPolicyError(err)) {
       setSyncStatus('offline');
     }
@@ -752,17 +683,8 @@ export async function pushKnowledgeNoteToCloud(note: KnowledgeNote): Promise<voi
 }
 
 export async function pushDeleteKnowledgeNoteToCloud(id: string): Promise<void> {
-  const mutationId = `mut_del_note_${id}`;
   const client = getSupabaseClient();
-
   if (!client) {
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'knowledge_note',
-      action: 'DELETE',
-      payload: JSON.stringify({ id }),
-      createdAt: new Date().toISOString(),
-    });
     setSyncStatus('offline');
     return;
   }
@@ -770,23 +692,12 @@ export async function pushDeleteKnowledgeNoteToCloud(id: string): Promise<void> 
   try {
     const { error } = await client.from('knowledge_notes').delete().eq('id', id);
     if (error) {
-      if (isSchemaOrPolicyError(error)) {
-        removePendingMutation(mutationId);
-        return;
-      }
+      if (isSchemaOrPolicyError(error)) return;
       throw error;
     }
-    removePendingMutation(mutationId);
     setSyncStatus('connected');
   } catch (err) {
-    console.warn('[CloudSync] Offline or failed pushDeleteKnowledgeNote, queued for retry:', err);
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'knowledge_note',
-      action: 'DELETE',
-      payload: JSON.stringify({ id }),
-      createdAt: new Date().toISOString(),
-    });
+    console.warn('[CloudSync] Failed pushDeleteKnowledgeNote:', err);
     if (!isSchemaOrPolicyError(err)) {
       setSyncStatus('offline');
     }
@@ -794,17 +705,8 @@ export async function pushDeleteKnowledgeNoteToCloud(id: string): Promise<void> 
 }
 
 export async function pushRepertoireStandardToCloud(std: RepertoireStandard): Promise<void> {
-  const mutationId = `mut_rep_${std.id}`;
   const client = getSupabaseClient();
-
   if (!client) {
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'repertoire_standard',
-      action: 'UPSERT',
-      payload: JSON.stringify(std),
-      createdAt: new Date().toISOString(),
-    });
     setSyncStatus('offline');
     return;
   }
@@ -814,23 +716,12 @@ export async function pushRepertoireStandardToCloud(std: RepertoireStandard): Pr
       .from('repertoire_standards')
       .upsert(repertoireToCloudRow(std), { onConflict: 'id' });
     if (error) {
-      if (isSchemaOrPolicyError(error)) {
-        removePendingMutation(mutationId);
-        return;
-      }
+      if (isSchemaOrPolicyError(error)) return;
       throw error;
     }
-    removePendingMutation(mutationId);
     setSyncStatus('connected');
   } catch (err) {
-    console.warn('[CloudSync] Offline or failed pushRepertoireStandard, queued for retry:', err);
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'repertoire_standard',
-      action: 'UPSERT',
-      payload: JSON.stringify(std),
-      createdAt: new Date().toISOString(),
-    });
+    console.warn('[CloudSync] Failed pushRepertoireStandard:', err);
     if (!isSchemaOrPolicyError(err)) {
       setSyncStatus('offline');
     }
@@ -838,17 +729,8 @@ export async function pushRepertoireStandardToCloud(std: RepertoireStandard): Pr
 }
 
 export async function pushDeleteRepertoireStandardFromCloud(id: string): Promise<void> {
-  const mutationId = `mut_del_rep_${id}`;
   const client = getSupabaseClient();
-
   if (!client) {
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'repertoire_standard',
-      action: 'DELETE',
-      payload: JSON.stringify({ id }),
-      createdAt: new Date().toISOString(),
-    });
     setSyncStatus('offline');
     return;
   }
@@ -856,140 +738,100 @@ export async function pushDeleteRepertoireStandardFromCloud(id: string): Promise
   try {
     const { error } = await client.from('repertoire_standards').delete().eq('id', id);
     if (error) {
-      if (isSchemaOrPolicyError(error)) {
-        removePendingMutation(mutationId);
-        return;
-      }
+      if (isSchemaOrPolicyError(error)) return;
       throw error;
     }
-    removePendingMutation(mutationId);
     setSyncStatus('connected');
   } catch (err) {
-    console.warn('[CloudSync] Offline or failed pushDeleteRepertoireStandard, queued for retry:', err);
-    savePendingMutation({
-      id: mutationId,
-      entityType: 'repertoire_standard',
-      action: 'DELETE',
-      payload: JSON.stringify({ id }),
-      createdAt: new Date().toISOString(),
-    });
+    console.warn('[CloudSync] Failed pushDeleteRepertoireStandard:', err);
     if (!isSchemaOrPolicyError(err)) {
       setSyncStatus('offline');
     }
   }
 }
 
-/**
- * Replays any offline mutations stored in `pending_mutations` to Supabase
- */
-export async function flushPendingMutations(): Promise<void> {
-  const client = getSupabaseClient();
-  if (!client) return;
+const LAST_OVERRIDE_SETTING_KEY = 'shed_v2_last_known_override_at';
+let forceAlignInFlight = false;
 
-  const pending = getPendingMutations();
-  if (pending.length === 0) return;
-
-  for (const mut of pending) {
-    try {
-      if (mut.entityType === 'exercise' && mut.action === 'UPSERT') {
-        const ex: Exercise = JSON.parse(mut.payload);
-        const { error } = await upsertExercisesWithFallback(client, [ex]);
-        if (!error || isSchemaOrPolicyError(error)) removePendingMutation(mut.id);
-      } else if (mut.entityType === 'exercise' && mut.action === 'DELETE') {
-        const { id } = JSON.parse(mut.payload);
-        const { error } = await client.from('exercises').delete().eq('id', id);
-        if (!error || isSchemaOrPolicyError(error)) removePendingMutation(mut.id);
-      } else if (mut.entityType === 'standard' && mut.action === 'UPSERT') {
-        const std: ActiveStandard = JSON.parse(mut.payload);
-        const { error } = await client
-          .from('active_standard')
-          .upsert(standardToCloudRow(std));
-        if (!error || isSchemaOrPolicyError(error)) removePendingMutation(mut.id);
-      } else if (mut.entityType === 'practice_log' && mut.action === 'UPSERT') {
-        const log: SessionLogEntry = JSON.parse(mut.payload);
-        const { error } = await client
-          .from('practice_logs')
-          .upsert(practiceLogToCloudRow(log));
-        if (!error || isSchemaOrPolicyError(error)) removePendingMutation(mut.id);
-      } else if (mut.entityType === 'user_state' && mut.action === 'UPSERT') {
-        const state: UserSyncState = JSON.parse(mut.payload);
-        const { error } = await client
-          .from('user_sync_state')
-          .upsert(userStateToCloudRow(state));
-        if (!error || isSchemaOrPolicyError(error)) removePendingMutation(mut.id);
-      } else if (mut.entityType === 'session_plan' && mut.action === 'UPSERT') {
-        const plan: SessionPlan = JSON.parse(mut.payload);
-        const { error } = await client
-          .from('session_plan')
-          .upsert(sessionPlanToCloudRow(plan));
-        if (!error || isSchemaOrPolicyError(error)) removePendingMutation(mut.id);
-      } else if (mut.entityType === 'knowledge_note' && mut.action === 'UPSERT') {
-        const note: KnowledgeNote = JSON.parse(mut.payload);
-        const { error } = await client
-          .from('knowledge_notes')
-          .upsert(knowledgeNoteToCloudRow(note));
-        if (!error || isSchemaOrPolicyError(error)) removePendingMutation(mut.id);
-      } else if (mut.entityType === 'knowledge_note' && mut.action === 'DELETE') {
-        const { id } = JSON.parse(mut.payload);
-        const { error } = await client.from('knowledge_notes').delete().eq('id', id);
-        if (!error || isSchemaOrPolicyError(error)) removePendingMutation(mut.id);
-      } else if (mut.entityType === 'repertoire_standard' && mut.action === 'UPSERT') {
-        const std: RepertoireStandard = JSON.parse(mut.payload);
-        const { error } = await client
-          .from('repertoire_standards')
-          .upsert(repertoireToCloudRow(std));
-        if (!error || isSchemaOrPolicyError(error)) removePendingMutation(mut.id);
-      } else if (mut.entityType === 'repertoire_standard' && mut.action === 'DELETE') {
-        const { id } = JSON.parse(mut.payload);
-        const { error } = await client.from('repertoire_standards').delete().eq('id', id);
-        if (!error || isSchemaOrPolicyError(error)) removePendingMutation(mut.id);
-      }
-    } catch {
-      // Leave in queue for next connectivity window
-    }
+async function deleteIdsInChunks(
+  client: SupabaseClient,
+  table: string,
+  ids: string[]
+): Promise<{ error: any }> {
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    const { error } = await client.from(table).delete().in('id', chunk);
+    if (error) return { error };
   }
+  return { error: null };
+}
+
+async function upsertRowsInChunks(
+  client: SupabaseClient,
+  table: string,
+  rows: Record<string, any>[],
+  options?: { onConflict?: string }
+): Promise<{ error: any }> {
+  for (let i = 0; i < rows.length; i += 100) {
+    const chunk = rows.slice(i, i + 100);
+    const { error } = options?.onConflict
+      ? await client.from(table).upsert(chunk, { onConflict: options.onConflict })
+      : await client.from(table).upsert(chunk);
+    if (error) return { error };
+  }
+  return { error: null };
 }
 
 /**
- * Primary synchronization entry point
+ * Primary synchronization entry point.
+ * Whenever online, the remote Supabase DB is 100% the single source of truth for every table.
  */
-export async function pullAllFromCloud(): Promise<{
+export async function pullAllFromCloud(_options?: {
+  forceReplaceLocal?: boolean;
+}): Promise<{
   success: boolean;
   count: number;
   error?: string;
 }> {
+  if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.onLine === false) {
+    setSyncStatus('offline');
+    return {
+      success: false,
+      count: getAllVaultExercises().length,
+      error: 'Offline mode: viewing read-only local cache.',
+    };
+  }
+
   const client = getSupabaseClient();
   if (!client) {
     setSyncStatus('offline');
     return {
       success: false,
       count: getAllVaultExercises().length,
-      error: 'Offline mode: serving local persistent cache.',
+      error: 'Offline mode: viewing read-only local cache.',
     };
   }
 
   try {
     setSyncStatus('syncing');
 
-    // Step 1: Flush offline outbox first so local offline edits aren't overwritten
-    await flushPendingMutations();
+    // No offline mutations are permitted; clear any legacy outbox entries so local never overwrites DB
+    clearPendingMutations();
 
-    // Step 2: Fetch Active Standard from Supabase
+    // 1. Fetch Active Standard from Supabase DB
     const { data: stdData, error: stdError } = await client
       .from('active_standard')
       .select('*')
       .limit(1);
 
-    let authoritativeStandard: ActiveStandard | null = null;
-    if (!stdError && stdData && stdData.length > 0) {
-      authoritativeStandard = cloudRowToStandard(stdData[0]);
-    } else if (!stdError && (!stdData || stdData.length === 0)) {
-      const localStd = getActiveStandard();
-      await client.from('active_standard').upsert(standardToCloudRow(localStd));
-      authoritativeStandard = localStd;
+    if (stdError && !isSchemaOrPolicyError(stdError)) {
+      throw stdError;
     }
 
-    // Step 3: Fetch All Exercises from Supabase
+    const authoritativeStandard: ActiveStandard | null =
+      !stdError && stdData && stdData.length > 0 ? cloudRowToStandard(stdData[0]) : null;
+
+    // 2. Fetch All Exercises from Supabase DB
     const { data: exData, error: exError } = await client
       .from('exercises')
       .select('*');
@@ -1003,49 +845,12 @@ export async function pullAllFromCloud(): Promise<{
       };
     }
 
-    const cloudBootstrapped = getAppSetting('cloud_bootstrapped_v2') === 'true';
-
-    // If brand new Supabase project with 0 rows and never bootstrapped before, seed it once
-    if ((!exData || exData.length === 0) && !cloudBootstrapped) {
-      const localExercises = getAllVaultExercises();
-      if (localExercises.length > 0) {
-        await upsertExercisesWithFallback(client, localExercises);
-      }
-      setAppSetting('cloud_bootstrapped_v2', 'true');
-      setSyncStatus('connected');
-      return { success: true, count: localExercises.length };
-    }
-
-    setAppSetting('cloud_bootstrapped_v2', 'true');
-
-    // Gather any remaining un-flushed mutations to protect them
-    const remainingMutations = getPendingMutations();
-    const pendingDeletedIds = new Set<string>();
-    const pendingUpsertExercises = new Map<string, Exercise>();
-
-    for (const mut of remainingMutations) {
-      if (mut.entityType === 'exercise') {
-        if (mut.action === 'DELETE') {
-          const parsed = JSON.parse(mut.payload);
-          if (parsed?.id) pendingDeletedIds.add(parsed.id);
-        } else if (mut.action === 'UPSERT') {
-          const parsed: Exercise = JSON.parse(mut.payload);
-          if (parsed?.id) pendingUpsertExercises.set(parsed.id, parsed);
-        }
-      }
-    }
-
     const remoteExercises = (exData || []).map(cloudRowToExercise);
 
-    // Step 4: Replace local cache with authoritative cloud snapshot (no write-back loop!)
-    replaceLocalCacheWithCloudData(
-      authoritativeStandard,
-      remoteExercises,
-      pendingDeletedIds,
-      pendingUpsertExercises
-    );
+    // Replace local cache strictly with authoritative DB snapshot
+    replaceLocalCacheWithCloudData(authoritativeStandard, remoteExercises);
 
-    // Step 5: Sync Practice Logs (Optional table — ignore schema errors)
+    // 3. Practice Logs — DB is source of truth
     try {
       const { data: logsData, error: logsError } = await client
         .from('practice_logs')
@@ -1053,22 +858,16 @@ export async function pullAllFromCloud(): Promise<{
         .order('practiced_at', { ascending: false })
         .limit(200);
 
-      if (!logsError) {
-        if (logsData && logsData.length > 0) {
-          upsertLocalPracticeLogsFromCloud(logsData.map(cloudRowToPracticeLog));
-        } else {
-          const localLogs = getPracticeLogs();
-          if (localLogs.length > 0) {
-            const rows = localLogs.map(practiceLogToCloudRow);
-            await client.from('practice_logs').upsert(rows);
-          }
-        }
+      if (!logsError && Array.isArray(logsData)) {
+        replaceLocalPracticeLogsFromCloud(logsData.map(cloudRowToPracticeLog));
+      } else if (logsError && !isSchemaOrPolicyError(logsError)) {
+        console.warn('[CloudSync] Practice logs sync notice:', logsError);
       }
     } catch (logErr) {
       console.warn('[CloudSync] Practice logs sync notice:', logErr);
     }
 
-    // Step 6: Sync User Sync State (Optional table — ignore schema errors)
+    // 4. User Sync State — DB is source of truth
     try {
       const { data: stateData, error: stateError } = await client
         .from('user_sync_state')
@@ -1076,19 +875,16 @@ export async function pullAllFromCloud(): Promise<{
         .eq('id', 'state_1')
         .limit(1);
 
-      if (!stateError) {
-        if (stateData && stateData.length > 0) {
-          upsertLocalUserStateFromCloud(cloudRowToUserState(stateData[0]));
-        } else {
-          const localState = getUserSyncState();
-          await client.from('user_sync_state').upsert(userStateToCloudRow(localState));
-        }
+      if (!stateError && stateData && stateData.length > 0) {
+        upsertLocalUserStateFromCloud(cloudRowToUserState(stateData[0]));
+      } else if (stateError && !isSchemaOrPolicyError(stateError)) {
+        console.warn('[CloudSync] User sync state notice:', stateError);
       }
     } catch (stateErr) {
       console.warn('[CloudSync] User sync state notice:', stateErr);
     }
 
-    // Step 7: Sync Session Plan (Optional table — ignore schema errors)
+    // 5. Session Plan — DB is source of truth
     try {
       const { data: planData, error: planError } = await client
         .from('session_plan')
@@ -1097,15 +893,12 @@ export async function pullAllFromCloud(): Promise<{
         .limit(1);
 
       if (!planError) {
-        const remotePlan = planData && planData.length > 0 ? cloudRowToSessionPlan(planData[0]) : null;
-        if (remotePlan) {
-          upsertLocalSessionPlanFromCloud(remotePlan);
-        } else {
-          const localPlan = getSessionPlan();
-          if (localPlan) {
-            await client.from('session_plan').upsert(sessionPlanToCloudRow(localPlan));
-          }
+        const remotePlan =
+          planData && planData.length > 0 ? cloudRowToSessionPlan(planData[0]) : null;
+        if (remotePlan?.lastOverrideAt) {
+          setAppSetting(LAST_OVERRIDE_SETTING_KEY, remotePlan.lastOverrideAt);
         }
+        forceSetLocalSessionPlanFromCloud(remotePlan);
       } else if (!isSchemaOrPolicyError(planError)) {
         console.warn('[CloudSync] Session plan sync notice:', planError);
       }
@@ -1113,55 +906,30 @@ export async function pullAllFromCloud(): Promise<{
       console.warn('[CloudSync] Session plan sync notice:', planErr);
     }
 
-    // Step 8: Sync Knowledge Notes (Optional table — ignore schema errors)
+    // 6. Knowledge Notes — DB is source of truth
     try {
       const { data: notesData, error: notesError } = await client
         .from('knowledge_notes')
         .select('*');
 
-      if (!notesError && notesData) {
-        const remoteNotes = notesData.map(cloudRowToKnowledgeNote);
-        if (remoteNotes.length > 0) {
-          upsertLocalKnowledgeNotesFromCloud(remoteNotes);
-        } else {
-          // First sync: if cloud is empty, seed cloud with local notes
-          const localNotes = getKnowledgeNotes();
-          if (localNotes.length > 0) {
-            await client
-              .from('knowledge_notes')
-              .upsert(localNotes.map(knowledgeNoteToCloudRow));
-          }
-        }
-      } else if (!isSchemaOrPolicyError(notesError)) {
+      if (!notesError && Array.isArray(notesData)) {
+        replaceLocalKnowledgeNotesFromCloud(notesData.map(cloudRowToKnowledgeNote));
+      } else if (notesError && !isSchemaOrPolicyError(notesError)) {
         console.warn('[CloudSync] Knowledge notes sync notice:', notesError);
       }
     } catch (noteErr) {
       console.warn('[CloudSync] Knowledge notes sync notice:', noteErr);
     }
 
-    // Step 9: Sync Repertoire Standards (Optional table — ignore schema errors)
+    // 7. Repertoire Standards — DB is source of truth
     try {
       const { data: repData, error: repError } = await client
         .from('repertoire_standards')
         .select('*');
 
       if (!repError && Array.isArray(repData)) {
-        const cloudStandards = repData.map(cloudRowToRepertoire);
-        upsertLocalRepertoireFromCloud(cloudStandards);
-
-        // Push any local repertoire rows not yet on cloud or newer locally
-        const cloudMap = new Map(cloudStandards.map((s) => [s.id, s]));
-        const localToPush = getStoredRepertoireStandards().filter((local) => {
-          const remote = cloudMap.get(local.id);
-          if (!remote) return true;
-          return new Date(local.updatedAt).getTime() > new Date(remote.updatedAt).getTime();
-        });
-        if (localToPush.length > 0) {
-          await client
-            .from('repertoire_standards')
-            .upsert(localToPush.map(repertoireToCloudRow));
-        }
-      } else if (!isSchemaOrPolicyError(repError)) {
+        replaceLocalRepertoireFromCloud(repData.map(cloudRowToRepertoire));
+      } else if (repError && !isSchemaOrPolicyError(repError)) {
         console.warn('[CloudSync] Repertoire standards sync notice:', repError);
       }
     } catch (repErr) {
@@ -1175,7 +943,237 @@ export async function pullAllFromCloud(): Promise<{
     return {
       success: false,
       count: getAllVaultExercises().length,
-      error: err?.message || 'Offline: using last persisted database snapshot.',
+      error: err?.message || 'Offline: viewing read-only local cache.',
+    };
+  }
+}
+
+/**
+ * Forces Supabase to match this device's exact local state across every table
+ * (deleting remote rows absent locally, upserting all local rows with fresh timestamps,
+ * and broadcasting a force_override signal so all other devices/users immediately align).
+ */
+export async function overrideRemoteWithLocalTruth(activePlanSnapshot?: SessionPlan): Promise<{
+  success: boolean;
+  summary?: string;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    setSyncStatus('offline');
+    return {
+      success: false,
+      error: 'Cloud sync is not configured. Connect your Supabase URL & Anon Key first.',
+    };
+  }
+
+  try {
+    setSyncStatus('syncing');
+    const nowIso = new Date().toISOString();
+
+    // Clear our local pending outbox because we are writing the complete local state directly
+    clearPendingMutations();
+
+    // 1. Active Standard
+    const localStandard = getActiveStandard();
+    const { data: remoteStdRows, error: stdFetchErr } = await client
+      .from('active_standard')
+      .select('id');
+    if (stdFetchErr) throw stdFetchErr;
+    const staleStdIds = (remoteStdRows || [])
+      .map((r: any) => String(r.id))
+      .filter((id) => id !== (localStandard.id || 'std_1'));
+    if (staleStdIds.length > 0) {
+      await deleteIdsInChunks(client, 'active_standard', staleStdIds);
+    }
+    const { error: stdUpsertErr } = await client
+      .from('active_standard')
+      .upsert(standardToCloudRow(localStandard));
+    if (stdUpsertErr) throw stdUpsertErr;
+
+    // 2. Exercises
+    const localExercises = getAllVaultExercises();
+    const localExIds = new Set(localExercises.map((e) => e.id));
+    const { data: remoteExRows, error: exFetchErr } = await client
+      .from('exercises')
+      .select('id');
+    if (exFetchErr) throw exFetchErr;
+    const exIdsToDelete = (remoteExRows || [])
+      .map((r: any) => String(r.id))
+      .filter((id) => !localExIds.has(id));
+    if (exIdsToDelete.length > 0) {
+      const { error: exDelErr } = await deleteIdsInChunks(client, 'exercises', exIdsToDelete);
+      if (exDelErr) throw exDelErr;
+    }
+    for (let i = 0; i < localExercises.length; i += 100) {
+      const chunk = localExercises.slice(i, i + 100);
+      const { error: exUpsertErr } = await upsertExercisesWithFallback(client, chunk);
+      if (exUpsertErr) throw exUpsertErr;
+    }
+
+    // 3. Practice Logs (optional table tolerant)
+    const localLogs = getPracticeLogs();
+    try {
+      const localLogIds = new Set(localLogs.map((l) => l.id));
+      const { data: remoteLogRows, error: logFetchErr } = await client
+        .from('practice_logs')
+        .select('id');
+      if (!logFetchErr) {
+        const logIdsToDelete = (remoteLogRows || [])
+          .map((r: any) => String(r.id))
+          .filter((id) => !localLogIds.has(id));
+        if (logIdsToDelete.length > 0) {
+          await deleteIdsInChunks(client, 'practice_logs', logIdsToDelete);
+        }
+        if (localLogs.length > 0) {
+          await upsertRowsInChunks(
+            client,
+            'practice_logs',
+            localLogs.map(practiceLogToCloudRow)
+          );
+        }
+      } else if (!isSchemaOrPolicyError(logFetchErr)) {
+        throw logFetchErr;
+      }
+    } catch (err) {
+      if (!isSchemaOrPolicyError(err)) throw err;
+    }
+
+    // 4. User Sync State (optional table tolerant)
+    const localUserState: UserSyncState = {
+      ...getUserSyncState(),
+      id: 'state_1',
+      updatedAt: nowIso,
+    };
+    upsertLocalUserStateFromCloud(localUserState);
+    try {
+      const { error: stateErr } = await client
+        .from('user_sync_state')
+        .upsert(userStateToCloudRow(localUserState));
+      if (stateErr && !isSchemaOrPolicyError(stateErr)) throw stateErr;
+    } catch (err) {
+      if (!isSchemaOrPolicyError(err)) throw err;
+    }
+
+    // 5. Knowledge Notes (optional table tolerant)
+    const localNotes = getKnowledgeNotes().map((n) => ({
+      ...n,
+      updatedAt: n.updatedAt || nowIso,
+    }));
+    try {
+      const localNoteIds = new Set(localNotes.map((n) => n.id));
+      const { data: remoteNoteRows, error: noteFetchErr } = await client
+        .from('knowledge_notes')
+        .select('id');
+      if (!noteFetchErr) {
+        const noteIdsToDelete = (remoteNoteRows || [])
+          .map((r: any) => String(r.id))
+          .filter((id) => !localNoteIds.has(id));
+        if (noteIdsToDelete.length > 0) {
+          await deleteIdsInChunks(client, 'knowledge_notes', noteIdsToDelete);
+        }
+        if (localNotes.length > 0) {
+          await upsertRowsInChunks(
+            client,
+            'knowledge_notes',
+            localNotes.map(knowledgeNoteToCloudRow)
+          );
+        }
+      } else if (!isSchemaOrPolicyError(noteFetchErr)) {
+        throw noteFetchErr;
+      }
+    } catch (err) {
+      if (!isSchemaOrPolicyError(err)) throw err;
+    }
+
+    // 6. Repertoire Standards (optional table tolerant)
+    const localRep = getStoredRepertoireStandards().map((s) => ({
+      ...s,
+      updatedAt: nowIso,
+    }));
+    try {
+      const localRepIds = new Set(localRep.map((s) => s.id));
+      const { data: remoteRepRows, error: repFetchErr } = await client
+        .from('repertoire_standards')
+        .select('id');
+      if (!repFetchErr) {
+        const repIdsToDelete = (remoteRepRows || [])
+          .map((r: any) => String(r.id))
+          .filter((id) => !localRepIds.has(id));
+        if (repIdsToDelete.length > 0) {
+          await deleteIdsInChunks(client, 'repertoire_standards', repIdsToDelete);
+        }
+        if (localRep.length > 0) {
+          await upsertRowsInChunks(
+            client,
+            'repertoire_standards',
+            localRep.map(repertoireToCloudRow),
+            { onConflict: 'id' }
+          );
+        }
+      } else if (!isSchemaOrPolicyError(repFetchErr)) {
+        throw repFetchErr;
+      }
+    } catch (err) {
+      if (!isSchemaOrPolicyError(err)) throw err;
+    }
+
+    // 7. Session Plan — stamped last with `lastOverrideAt = nowIso` so any device seeing
+    //    either the broadcast OR the session_plan postgres_changes event aligns after all
+    //    other tables are already populated on Supabase.
+    setAppSetting(LAST_OVERRIDE_SETTING_KEY, nowIso);
+    const basePlan = getSessionPlan() ?? activePlanSnapshot ?? null;
+    if (basePlan) {
+      const stampedPlan: SessionPlan = {
+        ...basePlan,
+        updatedAt: nowIso,
+        lastOverrideAt: nowIso,
+      };
+      forceSetLocalSessionPlanFromCloud(stampedPlan);
+      try {
+        const { error: planErr } = await client
+          .from('session_plan')
+          .upsert(sessionPlanToCloudRow(stampedPlan));
+        if (planErr && !isSchemaOrPolicyError(planErr)) throw planErr;
+      } catch (err) {
+        if (!isSchemaOrPolicyError(err)) throw err;
+      }
+    }
+
+    setAppSetting('cloud_bootstrapped_v2', 'true');
+    setAppSetting('cloud_logs_bootstrapped_v1', 'true');
+    setAppSetting('cloud_notes_bootstrapped_v1', 'true');
+    setAppSetting('cloud_repertoire_bootstrapped_v1', 'true');
+
+    // Broadcast force_override to all active realtime peers
+    if (currentChannel) {
+      try {
+        await currentChannel.send({
+          type: 'broadcast',
+          event: 'force_override',
+          payload: { overriddenAt: nowIso },
+        });
+      } catch {
+        // Non-blocking: postgres_changes on session_plan also triggers peer alignment
+      }
+    }
+
+    setSyncStatus('connected');
+    notifyRealtimeListeners();
+
+    const knownRepCount = localRep.filter((s) => s.isKnown).length;
+    return {
+      success: true,
+      summary: `${localExercises.length} exercises, ${knownRepCount} known standards, ${localNotes.length} notes, ${localLogs.length} logs pushed as truth.`,
+    };
+  } catch (err: any) {
+    console.warn('[CloudSync] overrideRemoteWithLocalTruth error:', err);
+    if (!isSchemaOrPolicyError(err)) {
+      setSyncStatus('offline');
+    }
+    return {
+      success: false,
+      error: err?.message || 'Failed to override remote data. Check your connection.',
     };
   }
 }
@@ -1189,6 +1187,7 @@ let currentChannel: ReturnType<SupabaseClient['channel']> | null = null;
 let currentBoundClient: SupabaseClient | null = null;
 let realtimeAppStateSub: { remove: () => void } | null = null;
 let realtimeOnlineHandler: (() => void) | null = null;
+let realtimeOfflineHandler: (() => void) | null = null;
 
 function notifyRealtimeListeners(): void {
   realtimeListeners.forEach((listener) => {
@@ -1198,6 +1197,27 @@ function notifyRealtimeListeners(): void {
       console.warn('[CloudSync] Realtime listener error:', err);
     }
   });
+}
+
+function triggerForceAlignFromPeer(overriddenAt?: string): void {
+  if (overriddenAt) {
+    const remoteMs = Date.parse(overriddenAt);
+    const localIso = getAppSetting(LAST_OVERRIDE_SETTING_KEY) || '';
+    const localMs = localIso ? Date.parse(localIso) : 0;
+    if (!Number.isNaN(remoteMs) && !Number.isNaN(localMs) && remoteMs <= localMs) {
+      return; // Already aligned to this override (or we are the sender)
+    }
+    setAppSetting(LAST_OVERRIDE_SETTING_KEY, overriddenAt);
+  }
+  if (forceAlignInFlight) return;
+  forceAlignInFlight = true;
+  pullAllFromCloud({ forceReplaceLocal: true })
+    .then((res) => {
+      if (res.success) notifyRealtimeListeners();
+    })
+    .finally(() => {
+      forceAlignInFlight = false;
+    });
 }
 
 function cleanupRealtimeChannel(): void {
@@ -1217,7 +1237,15 @@ function bindRealtimeChannel(): void {
 
   currentBoundClient = client;
   currentChannel = client
-    .channel('shed_realtime_sync')
+    .channel('shed_realtime_sync', {
+      config: {
+        broadcast: { self: false },
+      },
+    })
+    .on('broadcast', { event: 'force_override' }, (payload) => {
+      const overriddenAt = payload?.payload?.overriddenAt;
+      triggerForceAlignFromPeer(typeof overriddenAt === 'string' ? overriddenAt : undefined);
+    })
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'exercises' },
@@ -1226,7 +1254,7 @@ function bindRealtimeChannel(): void {
           if (payload.eventType === 'DELETE') {
             const oldId = payload.old?.id;
             if (oldId) {
-              deleteLocalExerciseFromCloud(oldId);
+              deleteLocalExerciseFromCloud(String(oldId));
               notifyRealtimeListeners();
             }
           } else if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
@@ -1265,7 +1293,13 @@ function bindRealtimeChannel(): void {
       { event: '*', schema: 'public', table: 'practice_logs' },
       (payload) => {
         try {
-          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+          if (payload.eventType === 'DELETE') {
+            const oldId = payload.old?.id;
+            if (oldId) {
+              deleteLocalPracticeLogFromCloud(String(oldId));
+              notifyRealtimeListeners();
+            }
+          } else if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
             const row = payload.new;
             if (row && row.id) {
               const log = cloudRowToPracticeLog(row);
@@ -1301,8 +1335,21 @@ function bindRealtimeChannel(): void {
       { event: '*', schema: 'public', table: 'session_plan' },
       (payload) => {
         try {
-          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+          if (payload.eventType === 'DELETE') {
+            forceSetLocalSessionPlanFromCloud(null);
+            notifyRealtimeListeners();
+          } else if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
             const plan = cloudRowToSessionPlan(payload.new);
+            if (plan?.lastOverrideAt) {
+              const localKnownIso = getAppSetting(LAST_OVERRIDE_SETTING_KEY) || '';
+              if (
+                !localKnownIso ||
+                Date.parse(plan.lastOverrideAt) > Date.parse(localKnownIso)
+              ) {
+                triggerForceAlignFromPeer(plan.lastOverrideAt);
+                return;
+              }
+            }
             // Only refresh when the row was newer than ours; our own echo is ignored.
             if (plan && upsertLocalSessionPlanFromCloud(plan)) {
               notifyRealtimeListeners();
@@ -1325,7 +1372,7 @@ function bindRealtimeChannel(): void {
             }
           } else if (payload.eventType === 'DELETE') {
             if (payload.old?.id) {
-              deleteLocalKnowledgeNoteFromCloud(payload.old.id);
+              deleteLocalKnowledgeNoteFromCloud(String(payload.old.id));
               notifyRealtimeListeners();
             }
           }
@@ -1358,6 +1405,11 @@ function bindRealtimeChannel(): void {
     .subscribe((status) => {
       if (status === 'SUBSCRIBED') {
         setSyncStatus('connected');
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        // Verify connectivity immediately; if unreachable, pullAllFromCloud flips status to 'offline'
+        pullAllFromCloud().then((res) => {
+          if (res.success) notifyRealtimeListeners();
+        });
       }
     });
 }
@@ -1373,19 +1425,33 @@ export function subscribeToRealtimeChanges(onDataUpdated: () => void): () => voi
       realtimeAppStateSub = AppState.addEventListener('change', (nextAppState) => {
         if (nextAppState === 'active') {
           pullAllFromCloud().then((res) => {
-            if (res.success) notifyRealtimeListeners();
+            if (res.success) {
+              bindRealtimeChannel();
+              notifyRealtimeListeners();
+            }
           });
         }
       });
     }
 
-    if (Platform.OS === 'web' && typeof window !== 'undefined' && !realtimeOnlineHandler) {
-      realtimeOnlineHandler = () => {
-        pullAllFromCloud().then((res) => {
-          if (res.success) notifyRealtimeListeners();
-        });
-      };
-      window.addEventListener('online', realtimeOnlineHandler);
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (!realtimeOnlineHandler) {
+        realtimeOnlineHandler = () => {
+          pullAllFromCloud().then((res) => {
+            if (res.success) {
+              bindRealtimeChannel();
+              notifyRealtimeListeners();
+            }
+          });
+        };
+        window.addEventListener('online', realtimeOnlineHandler);
+      }
+      if (!realtimeOfflineHandler) {
+        realtimeOfflineHandler = () => {
+          setSyncStatus('offline');
+        };
+        window.addEventListener('offline', realtimeOfflineHandler);
+      }
     }
   }
 
@@ -1393,6 +1459,10 @@ export function subscribeToRealtimeChanges(onDataUpdated: () => void): () => voi
     realtimeListeners.delete(onDataUpdated);
   };
 }
+
+// Enforce strict read-only offline mode: DB is the only source of truth when online,
+// and no mutations are allowed while offline.
+registerMutationGuard(canMutateOnline, notifyOfflineWriteBlocked);
 
 // Automatically wire repository mutations to direct Supabase R/W operations
 registerCloudSyncHandlers({

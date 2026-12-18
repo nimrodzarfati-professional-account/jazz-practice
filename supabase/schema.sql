@@ -191,3 +191,25 @@ DO $$
 BEGIN
   BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.repertoire_standards; EXCEPTION WHEN OTHERS THEN NULL; END;
 END $$;
+
+-- 8. Explicit Table Privileges for PostgREST (anon & authenticated) + Full Delete Payloads for Realtime
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  public.active_standard,
+  public.exercises,
+  public.practice_logs,
+  public.user_sync_state,
+  public.session_plan,
+  public.knowledge_notes,
+  public.repertoire_standards
+TO anon, authenticated;
+
+ALTER TABLE public.active_standard REPLICA IDENTITY FULL;
+ALTER TABLE public.exercises REPLICA IDENTITY FULL;
+ALTER TABLE public.practice_logs REPLICA IDENTITY FULL;
+ALTER TABLE public.user_sync_state REPLICA IDENTITY FULL;
+ALTER TABLE public.session_plan REPLICA IDENTITY FULL;
+ALTER TABLE public.knowledge_notes REPLICA IDENTITY FULL;
+ALTER TABLE public.repertoire_standards REPLICA IDENTITY FULL;
+
+NOTIFY pgrst, 'reload schema';

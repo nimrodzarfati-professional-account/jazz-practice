@@ -15,13 +15,14 @@ import {
   ScrollView,
   Pressable,
   StyleSheet,
-  Alert,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { useTheme } from '../../theme/ThemeContext';
 import { KnowledgeNote, KnowledgeCategory } from '../../types/knowledge';
+import { assertOnlineForMutation } from '../../db/repository';
 import { VintageMarkdown } from './VintageMarkdown';
 import { WikiLinkPickerModal } from './WikiLinkPickerModal';
+import { Callout } from '../Callout';
 import { StampButton } from '../StampButton';
 import { StampModal } from '../StampModal';
 import { SegmentedStamp } from '../SegmentedStamp';
@@ -59,6 +60,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
   const [tags, setTags] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<'edit' | 'preview'>('edit');
   const [showLinkPicker, setShowLinkPicker] = useState(false);
+  const [titleError, setTitleError] = useState(false);
 
   useEffect(() => {
     if (noteToEdit) {
@@ -77,6 +79,7 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
       setTagsInput('');
     }
     setActiveTab('edit');
+    setTitleError(false);
   }, [noteToEdit, visible]);
 
   if (!visible) return null;
@@ -106,9 +109,11 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
 
   const handleSave = () => {
     if (!title.trim()) {
-      Alert.alert('Title Required', 'Please enter a title for this knowledge note.');
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      setTitleError(true);
       return;
     }
+    if (!assertOnlineForMutation()) return;
 
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     onSave({
@@ -140,12 +145,22 @@ export const NoteEditorModal: React.FC<NoteEditorModalProps> = ({
         }
       >
         <View style={styles.container}>
+          {titleError && (
+            <Callout
+              tone="warn"
+              title="TITLE REQUIRED"
+              body="Enter a title for this knowledge note before saving."
+            />
+          )}
           {/* Title Input */}
         <View style={styles.fieldBlock}>
           <Text style={[typography.stamp, { color: colors.inkBlack }]}>NOTE TITLE:</Text>
           <TextInput
             value={title}
-            onChangeText={setTitle}
+            onChangeText={(next) => {
+              setTitle(next);
+              if (titleError && next.trim()) setTitleError(false);
+            }}
             placeholder="e.g. Barry Harris Half-Step Rules"
             placeholderTextColor={colors.inkMuted}
             style={[

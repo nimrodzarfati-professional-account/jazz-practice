@@ -169,6 +169,7 @@ export interface SessionPlan {
   startedAt: string | null;
   completedAt: string | null;
   updatedAt: string;               // LWW key for cloud sync
+  lastOverrideAt?: string;         // Set when a device overrides remote as source of truth
 }
 
 export interface ResolvedBlock extends SessionBlock {

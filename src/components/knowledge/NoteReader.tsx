@@ -7,14 +7,14 @@
  * - Related Shed Engine practice exercises
  * - Quick Action Buttons (Edit, Pin, Copy Markdown, Delete)
  */
-import React from 'react';
+import React, { useState } from 'react';
 import {
   View,
   Text,
   ScrollView,
   Pressable,
   StyleSheet,
-  Alert,
+  Platform,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { useTheme } from '../../theme/ThemeContext';
@@ -25,8 +25,11 @@ import {
   exportNoteAsMarkdown,
 } from '../../db/knowledgeRepository';
 import { VintageMarkdown } from './VintageMarkdown';
+import { ActionSheet } from '../ActionSheet';
 import { StampBadge } from '../StampBadge';
 import { StampButton } from '../StampButton';
+import { StampInput } from '../StampInput';
+import { StampModal } from '../StampModal';
 import { CreamBlock } from '../CreamBlock';
 import { Exercise } from '../../types/models';
 
@@ -55,6 +58,10 @@ export const NoteReader: React.FC<NoteReaderProps> = ({
 }) => {
   const { colors, typography } = useTheme();
 
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [copiedMd, setCopiedMd] = useState(false);
+
   const noteTitle = note?.title || 'Untitled Note';
   const noteContent = note?.content || '';
   const noteTags = Array.isArray(note?.tags) ? note.tags : [];
@@ -75,28 +82,45 @@ export const NoteReader: React.FC<NoteReaderProps> = ({
     );
   });
 
-  const handleCopyMarkdown = () => {
-    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    const md = exportNoteAsMarkdown(note);
-    Alert.alert('Markdown Preview', md);
+  const copyTextToWebClipboard = async (text: string): Promise<boolean> => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {}
+    }
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      try {
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.focus();
+        area.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(area);
+        return ok;
+      } catch {}
+    }
+    return false;
+  };
+
+  const exportedMarkdown = exportNoteAsMarkdown(note);
+
+  const handleCopyMarkdown = async () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    const didCopy = await copyTextToWebClipboard(exportedMarkdown);
+    setCopiedMd(didCopy);
+    if (didCopy) {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    }
+    setExportModalOpen(true);
   };
 
   const handleDeletePrompt = () => {
-    Alert.alert(
-      'Delete Note',
-      `Are you sure you want to delete "${note.title}" from your knowledge vault?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: () => {
-            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-            onDelete(note.id);
-          },
-        },
-      ]
-    );
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setConfirmDeleteOpen(true);
   };
 
   const handleWikiLinkPress = (targetTitle: string) => {
@@ -145,13 +169,15 @@ export const NoteReader: React.FC<NoteReaderProps> = ({
           </Pressable>
 
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Export markdown"
             onPress={handleCopyMarkdown}
             style={[
               styles.actionIconBtn,
               { borderColor: colors.inkBlack, backgroundColor: colors.recessedSurface },
             ]}
           >
-            <Text style={[typography.stampSmall, { color: colors.inkBlack }]}>📋 MD</Text>
+            <Text style={[typography.stampSmall, { color: colors.inkBlack }]}>EXPORT MD</Text>
           </Pressable>
 
           <Pressable
@@ -327,6 +353,61 @@ export const NoteReader: React.FC<NoteReaderProps> = ({
           </View>
         )}
       </CreamBlock>
+      <ActionSheet
+        visible={confirmDeleteOpen}
+        title={`Delete "${noteTitle}"?`}
+        onClose={() => setConfirmDeleteOpen(false)}
+        actions={[
+          {
+            label: 'DELETE NOTE',
+            variant: 'alert',
+            onPress: () => {
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+              onDelete(note.id);
+            },
+          },
+        ]}
+      />
+
+      <StampModal
+        visible={exportModalOpen}
+        title="EXPORT MARKDOWN"
+        subtitle={
+          copiedMd
+            ? 'Copied to clipboard. You can also select and copy the raw markdown below.'
+            : 'Select and copy the Obsidian-compatible markdown below.'
+        }
+        onClose={() => setExportModalOpen(false)}
+        actions={
+          <>
+            <StampButton
+              label={copiedMd ? '✓ COPIED' : 'COPY TO CLIPBOARD'}
+              variant={copiedMd ? 'tertiary' : 'primary'}
+              size="sm"
+              onPress={async () => {
+                const ok = await copyTextToWebClipboard(exportedMarkdown);
+                setCopiedMd(ok);
+                if (ok) {
+                  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                }
+              }}
+            />
+            <StampButton
+              label="CLOSE"
+              variant="tertiary"
+              size="sm"
+              onPress={() => setExportModalOpen(false)}
+            />
+          </>
+        }
+      >
+        <StampInput
+          label="MARKDOWN (.MD)"
+          value={exportedMarkdown}
+          onChangeText={() => {}}
+          multiline
+        />
+      </StampModal>
     </ScrollView>
   );
 };
