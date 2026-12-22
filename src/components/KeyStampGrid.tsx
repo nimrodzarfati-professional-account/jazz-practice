@@ -62,6 +62,10 @@ export const KeyStampGrid: React.FC<KeyStampGridProps> = ({
               accessibilityRole={isSingle ? 'radio' : 'checkbox'}
               accessibilityState={isSingle ? { selected: isStamped } : { checked: isStamped }}
               onPress={() => handlePress(k)}
+              accessibilityRole="button"
+              accessibilityLabel={`Key of ${k}`}
+              accessibilityState={{ checked: isStamped }}
+              accessibilityHint="Toggle mastery of this key"
               style={[
                 styles.cell,
                 isDesktop ? styles.cellDesktop : styles.cellMobile,
