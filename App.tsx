@@ -30,6 +30,8 @@ import {
   toggleExerciseRotation,
   setExerciseHomework,
   resolveHomeworkDecision,
+  getLocalPref,
+  setLocalPref,
 } from './src/db/repository';
 import {
   isCloudConfigured,
@@ -64,6 +66,11 @@ function AppContent() {
     isOffline,
   } = useSession();
   const [activeTab, setActiveTab] = useState<TabRoute>('today');
+  const [codexOpenNoteId, setCodexOpenNoteId] = useState<string | null>(() => {
+    const saved = getLocalPref('pref_codex_open_note_id', '');
+    return saved || null;
+  });
+  const [codexNavHistory, setCodexNavHistory] = useState<string[]>([]);
   const [codexSearchRequest, setCodexSearchRequest] = useState<{
     query: string;
     nonce: number;
@@ -269,6 +276,9 @@ function AppContent() {
       <LibraryScreen
         onStartNow={handleStartNow}
         onOpenKnowledge={(query) => {
+          setCodexOpenNoteId(null);
+          setCodexNavHistory([]);
+          setLocalPref('pref_codex_open_note_id', '');
           setCodexSearchRequest({ query: query ?? '', nonce: Date.now() });
           setActiveTab('knowledge');
         }}
@@ -279,6 +289,14 @@ function AppContent() {
       <KnowledgeScreen
         onStartExercise={handleStartNow}
         externalSearchRequest={codexSearchRequest}
+        openNoteId={codexOpenNoteId}
+        navHistory={codexNavHistory}
+        onChangeNavigation={(noteId, history) => {
+          setCodexOpenNoteId(noteId);
+          setCodexNavHistory(history);
+          setLocalPref('pref_codex_open_note_id', noteId ?? '');
+        }}
+        onConsumeExternalSearch={() => setCodexSearchRequest(null)}
       />
     ) : (
       <ProgressScreen onOpenStandards={() => setActiveTab('standards')} />

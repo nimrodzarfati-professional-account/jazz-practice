@@ -1458,7 +1458,11 @@ export function incrementExerciseSkipped(id: string): void {
 // Device-local preferences (not synced)
 // ==============================================================================
 
-export type LocalPrefKey = 'pref_auto_start_next' | 'pref_reminder_enabled' | 'pref_reminder_hour';
+export type LocalPrefKey =
+  | 'pref_auto_start_next'
+  | 'pref_reminder_enabled'
+  | 'pref_reminder_hour'
+  | 'pref_codex_open_note_id';
 
 export function getLocalPref(key: LocalPrefKey, fallback: string): string {
   return getAppSetting(key) ?? fallback;

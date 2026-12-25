@@ -8,7 +8,7 @@
  * - Full-text search and tag filtering
  * - Direct integration with Shed Engine practice exercises
  */
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -32,7 +32,7 @@ import {
   getOutgoingLinks,
   getBacklinks,
 } from '../db/knowledgeRepository';
-import { extractFrontmatter } from '../services/markdownParser';
+import { stripMarkdownToPlainText } from '../services/markdownParser';
 import { SectionHeader } from '../components/SectionHeader';
 import { StampBadge } from '../components/StampBadge';
 import { StampButton } from '../components/StampButton';
@@ -43,20 +43,29 @@ import { GraphView } from '../components/knowledge/GraphView';
 import { NoteReader } from '../components/knowledge/NoteReader';
 import { NoteEditorModal } from '../components/knowledge/NoteEditorModal';
 import { ImportMarkdownModal } from '../components/knowledge/ImportMarkdownModal';
+import { getLocalPref, setLocalPref } from '../db/repository';
 import { subscribeToRealtimeChanges } from '../services/CloudSyncService';
 
 interface KnowledgeScreenProps {
   onStartExercise?: (exerciseId: string) => void;
   externalSearchRequest?: { query: string; nonce: number } | null;
+  openNoteId?: string | null;
+  navHistory?: string[];
+  onChangeNavigation?: (noteId: string | null, history: string[]) => void;
+  onConsumeExternalSearch?: () => void;
 }
 
 export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
   onStartExercise,
   externalSearchRequest,
+  openNoteId,
+  navHistory: controlledHistory,
+  onChangeNavigation,
+  onConsumeExternalSearch,
 }) => {
   const { colors, typography } = useTheme();
   const { isDesktop } = useResponsiveLayout();
-  const { exercises } = useSession();
+  const { exercises, song } = useSession();
 
   const [notes, setNotes] = useState<KnowledgeNote[]>(() => {
     try {
@@ -70,9 +79,28 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<KnowledgeCategory | 'ALL'>('ALL');
   const [viewMode, setViewMode] = useState<'list' | 'graph'>('list');
 
-  // Navigation Stack for Obsidian WikiLink traversal
-  const [currentNoteId, setCurrentNoteId] = useState<string | null>(null);
-  const [navHistory, setNavHistory] = useState<string[]>([]);
+  // Navigation Stack for Obsidian WikiLink traversal (persists across tab/window switches)
+  const [internalNoteId, setInternalNoteId] = useState<string | null>(() => {
+    const saved = getLocalPref('pref_codex_open_note_id', '');
+    return saved || null;
+  });
+  const [internalHistory, setInternalHistory] = useState<string[]>([]);
+  const lastSearchNonceRef = useRef<number | null>(null);
+
+  const isControlledNav = openNoteId !== undefined;
+  const currentNoteId = isControlledNav ? openNoteId : internalNoteId;
+  const navHistory = isControlledNav ? (controlledHistory ?? []) : internalHistory;
+
+  const setNavigation = (nextNoteId: string | null, nextHistory: string[]) => {
+    setLocalPref('pref_codex_open_note_id', nextNoteId ?? '');
+    if (onChangeNavigation) {
+      onChangeNavigation(nextNoteId, nextHistory);
+    }
+    if (!isControlledNav) {
+      setInternalNoteId(nextNoteId);
+      setInternalHistory(nextHistory);
+    }
+  };
 
   // Modals
   const [isEditorVisible, setIsEditorVisible] = useState(false);
@@ -100,13 +128,15 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
 
   useEffect(() => {
     if (!externalSearchRequest) return;
-    setCurrentNoteId(null);
-    setNavHistory([]);
+    if (lastSearchNonceRef.current === externalSearchRequest.nonce) return;
+    lastSearchNonceRef.current = externalSearchRequest.nonce;
+    setNavigation(null, []);
     setViewMode('list');
     setSelectedCategory('ALL');
     setSelectedTag(null);
     setSearchQuery(externalSearchRequest.query);
-  }, [externalSearchRequest]);
+    onConsumeExternalSearch?.();
+  }, [externalSearchRequest]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Compute all unique tags across notes with counts
   const tagCounts = useMemo(() => {
@@ -163,12 +193,9 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
   // Open a note in reading mode
   const handleOpenNote = (noteId: string) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    if (currentNoteId && currentNoteId !== noteId) {
-      setNavHistory((prev) => [...prev, currentNoteId]);
-    } else {
-      setNavHistory([]);
-    }
-    setCurrentNoteId(noteId);
+    const nextHistory =
+      currentNoteId && currentNoteId !== noteId ? [...navHistory, currentNoteId] : [];
+    setNavigation(noteId, nextHistory);
   };
 
   // Traverse a WikiLink: [[Target]]
@@ -205,10 +232,9 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     if (navHistory.length > 0) {
       const prevId = navHistory[navHistory.length - 1];
-      setNavHistory((prev) => prev.slice(0, -1));
-      setCurrentNoteId(prevId);
+      setNavigation(prevId, navHistory.slice(0, -1));
     } else {
-      setCurrentNoteId(null);
+      setNavigation(null, []);
     }
   };
 
@@ -219,7 +245,7 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
     const saved = saveKnowledgeNote(noteInput);
     reloadNotes();
     if (currentNoteId === saved.id || !currentNoteId) {
-      setCurrentNoteId(saved.id);
+      setNavigation(saved.id, navHistory);
     }
   };
 
@@ -228,8 +254,7 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
     deleteKnowledgeNote(noteId);
     reloadNotes();
     if (currentNoteId === noteId) {
-      setCurrentNoteId(null);
-      setNavHistory([]);
+      setNavigation(null, []);
     }
   };
 
@@ -240,14 +265,34 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
     reloadNotes();
   };
 
+  // Update note content inline (e.g. interactive task toggle)
+  const handleUpdateNoteContent = (noteId: string, nextContent: string) => {
+    const existing = getNoteById(noteId);
+    if (!existing) return;
+    saveKnowledgeNote({
+      id: existing.id,
+      title: existing.title,
+      content: nextContent,
+      category: existing.category,
+      tags: existing.tags,
+      pinned: existing.pinned,
+      relatedExerciseIds: existing.relatedExerciseIds,
+      createdAt: existing.createdAt,
+    });
+    reloadNotes();
+  };
+
+  // Navigate from a #tag inside NoteReader back to the filtered vault list
+  const handleSelectTagFromReader = (tag: string) => {
+    setNavigation(null, []);
+    setViewMode('list');
+    setSelectedCategory('ALL');
+    setSelectedTag(tag);
+  };
+
   // Clean snippet for preview card
   const getNoteSnippet = (content: string) => {
-    const { body } = extractFrontmatter(content || '');
-    const lines = (body || '')
-      .split('\n')
-      .map((l) => (l || '').trim())
-      .filter((l) => l && !l.startsWith('#') && !l.startsWith('---') && !l.startsWith('```'));
-    return lines.slice(0, 2).join(' ').replace(/[>*_`]/g, '');
+    return stripMarkdownToPlainText(content || '');
   };
 
   const currentNote = currentNoteId ? getNoteById(currentNoteId) : null;
@@ -260,6 +305,7 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
           note={currentNote}
           allNotes={notes}
           exercises={exercises}
+          activeStandard={song}
           onBack={handleBackFromReader}
           onEdit={(n) => {
             setNoteToEdit(n);
@@ -267,7 +313,9 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
           }}
           onDelete={handleDeleteNote}
           onTogglePin={handleTogglePin}
+          onUpdateContent={handleUpdateNoteContent}
           onNavigateToNote={handleNavigateWikiLink}
+          onSelectTag={handleSelectTagFromReader}
           onStartExercise={onStartExercise}
         />
       ) : (
@@ -591,6 +639,8 @@ export const KnowledgeScreen: React.FC<KnowledgeScreenProps> = ({
         visible={isEditorVisible}
         noteToEdit={noteToEdit}
         allNotes={notes}
+        exercises={exercises}
+        activeStandard={song}
         onSave={handleSaveNote}
         onClose={() => setIsEditorVisible(false)}
       />

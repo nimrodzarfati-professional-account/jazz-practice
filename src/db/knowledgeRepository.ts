@@ -349,10 +349,24 @@ export function getBacklinks(
     );
 
     if (mentionsTarget) {
-      // Find context snippet (the sentence or line with [[link]])
+      // Find context snippet on the line actually mentioning targetTitle
       const lines = (note.content || '').split('\n');
-      const matchingLine = lines.find((l) => l.includes('[[')) || note.title;
-      const cleanSnippet = matchingLine.replace(/[#*`_>]/g, '').trim();
+      const matchingLine =
+        lines.find((l) => {
+          const lineLinks = extractWikiLinks(l);
+          return lineLinks.some(
+            (ll) =>
+              normalizeTitle(ll.title) === targetNorm ||
+              targetNorm.includes(normalizeTitle(ll.title)) ||
+              normalizeTitle(ll.title).includes(targetNorm)
+          );
+        }) || note.title;
+      const cleanSnippet = matchingLine
+        .replace(/!\[\[([^\]]+)\]\]/g, '$1')
+        .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+        .replace(/\[\[([^\]]+)\]\]/g, '$1')
+        .replace(/[#*`_>~]/g, '')
+        .trim();
 
       backlinks.push({
         sourceNoteId: note.id,
@@ -476,18 +490,31 @@ export function buildKnowledgeGraph(allNotes: KnowledgeNote[]): KnowledgeGraphDa
  * Export a note as a standard markdown file string with YAML frontmatter
  */
 export function exportNoteAsMarkdown(note: KnowledgeNote): string {
+  const { frontmatter: existingFm, body } = extractFrontmatter(note.content);
+  const customLines: string[] = [];
+  for (const [k, v] of Object.entries(existingFm)) {
+    const lk = k.toLowerCase();
+    if (lk === 'title' || lk === 'category' || lk === 'tags' || lk === 'updated') continue;
+    if (Array.isArray(v)) {
+      customLines.push(`${k}: [${v.map((item) => `"${String(item).replace(/"/g, '\\"')}"`).join(', ')}]`);
+    } else if (typeof v === 'number' || typeof v === 'boolean') {
+      customLines.push(`${k}: ${v}`);
+    } else if (v !== undefined && v !== '') {
+      customLines.push(`${k}: "${String(v).replace(/"/g, '\\"')}"`);
+    }
+  }
+
   const frontmatter = [
     '---',
     `title: "${note.title.replace(/"/g, '\\"')}"`,
     `category: ${note.category}`,
     `tags: [${note.tags.map((t) => `"${t}"`).join(', ')}]`,
+    ...customLines,
     `updated: "${note.updatedAt}"`,
     '---',
     '',
   ].join('\n');
 
-  // Strip existing frontmatter if duplicate
-  const { body } = extractFrontmatter(note.content);
   return `${frontmatter}\n${body.trim()}\n`;
 }
 
